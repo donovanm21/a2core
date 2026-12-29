@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Resolve Nura/Alpine packages on x86_64, then install offline in an ARM64 VM.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/kernel/profile.sh"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
+fs="${A2CORE_PACKAGE_CACHE:-$cache/fs}"
+if [[ $# -gt 0 && ( $# -ne 1 || $1 != --packages-only ) ]]; then
+    echo "Usage: prepare-rootfs [--packages-only]" >&2
+    exit 2
+fi
+keys="$cache/pmbootstrap/pmb/data/keys"
+if [[ ! -d "$keys" ]]; then
+    git init -q "$cache/pmbootstrap"
+    git -C "$cache/pmbootstrap" fetch --depth 1 https://gitlab.nura.eco/nura/pmbootstrap.git 1766d7e3661764f159cc9d9dc01f9ea8747582e0
+    git -C "$cache/pmbootstrap" checkout --detach FETCH_HEAD
+fi
+mkdir -p "$fs"/{pkgs,db/etc/apk/keys,db/var/cache/apk}
+cd "$fs"
+cp "$keys/"*.pub db/etc/apk/keys/
+cp "$root/rootfs/repositories" db/etc/apk/
+echo aarch64 > db/etc/apk/arch
+for arch in x86_64 aarch64; do
+    mkdir -p "$arch"
+    if [[ ! -s "$arch/apk.apk" ]]; then
+        curl -fsSL --retry 3 "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/$arch/apk-tools-static-3.0.15-r0.apk" -o "$arch/apk.apk"
+    fi
+    tar --warning=no-unknown-keyword -xzf "$arch/apk.apk" -C "$arch" --wildcards 'sbin/apk.static*'
+    sig=("$arch"/sbin/apk.static.SIGN.RSA.sha256.*)
+    openssl dgst -sha256 -verify "$keys/${sig[0]##*sha256.}" -signature "${sig[0]}" "$arch/sbin/apk.static"
+done
+apk=("$fs/x86_64/sbin/apk.static" --root "$fs/db" --arch aarch64 --no-progress)
+"${apk[@]}" add --initdb --usermode --no-scripts
+mapfile -t packages < "$root/rootfs/packages"
+"${apk[@]}" fetch --recursive --output pkgs "${packages[@]}"
+# Keep signed indexes so the guest can verify packages from both repositories.
+mkdir -p mirror
+for index in db/var/cache/apk/APKINDEX.*.tar.gz; do
+    repo=mirror/$(basename "$index" .tar.gz)/aarch64
+    mkdir -p "$repo"
+    cp "$index" "$repo/APKINDEX.tar.gz"
+    for pkg in pkgs/*.apk; do
+        ln -sfn "../../../$pkg" "$repo/${pkg##*/}"
+    done
+done
+if [[ ${1:-} == --packages-only ]]; then exit 0; fi
+# Virtual devices are only for the builder and test VM. Never package this Image.
+build="$cache/a2-build/$kernel_dir"
+src="$build/linux-$version"
+out="$build/out"
+exec 9>"$build/build.lock"
+flock -n 9 || { echo 'Kernel build already running' >&2; exit 1; }
+cp "$root/artifacts/$release/config" "$out/.config"
+"$src/scripts/config" --file "$out/.config" -e VIRTIO_MENU -e VIRTIO_MMIO \
+    -e VIRTIO_BLK -e VIRTIO_NET -e HW_RANDOM -e HW_RANDOM_VIRTIO
+export KBUILD_BUILD_USER=mobile KBUILD_BUILD_HOST=linux KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_TIMESTAMP='2026-12-26 00:00:00 UTC'
+kmake=(make -C "$src" ARCH=arm64 LLVM=1 O="$out" -j"${JOBS:-7}")
+"${kmake[@]}" olddefconfig
+nice -n 10 "${kmake[@]}" Image
+cp "$out/arch/arm64/boot/Image" "$build/Image.virt.tmp"
+mv "$build/Image.virt.tmp" "$build/Image.virt"

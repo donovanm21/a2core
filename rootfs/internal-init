@@ -1,0 +1,43 @@
+#!/bin/sh
+# PID 1 in the internal-storage initramfs. Never format or repair a device.
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+fail() {
+    echo "A2CORE: internal root unavailable. Halting." >&2
+    poweroff -f
+    while :; do sleep 3600; done
+}
+trap fail EXIT
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+# Only a matching USERDATA partition may be used. vda26 is the VM equivalent.
+n=0
+while :; do
+    for part in /sys/class/block/mmcblk*p26 /sys/class/block/vda26; do
+        [ -f "$part/uevent" ] || continue
+        grep -qix 'PARTNAME=USERDATA' "$part/uevent" || continue
+        [ "$(cat "$part/size")" = 11354112 ] || continue
+        dev=/dev/${part##*/}
+        [ -b "$dev" ] && break 2
+    done
+    n=$((n+1))
+    [ "$n" -lt 30 ] || exit 1
+    sleep 1
+done
+echo "A2CORE: mapping $dev"
+losetup -P /dev/loop0 "$dev"
+root=/dev/loop0p2
+[ -b "$root" ]
+grep -qx 'PARTNAME=pmOS_root' /sys/class/block/loop0p2/uevent
+[ "$(cat /sys/class/block/loop0p2/start)" = 264192 ]
+[ "$(cat /sys/class/block/loop0p2/size)" = 11087872 ]
+# Check the ext4 superblock UUID before allowing a writable mount.
+uuid=$(dd if="$root" bs=1 skip=1128 count=16 2>/dev/null | hexdump -v -e '1/1 "%02x"')
+[ "$uuid" = "$(cat /root-id)" ]
+mount -t ext4 -o rw "$root" /newroot
+[ -x /newroot/usr/lib/systemd/systemd ]
+echo "A2CORE: verified nested ext4 on $root"
+for fs in proc sys dev; do mount --move "/$fs" "/newroot/$fs"; done
+exec /bin/busybox switch_root /newroot /sbin/init

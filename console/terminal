@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+socket=/run/a2core-terminal/tty.sock
+rm -f "$socket"
+umask 007
+# Choose the command once per daemon. A setup client can never spawn a shell.
+if [ -L /etc/a2core-console/users ]; then
+    set -- /usr/local/bin/console-login --setup
+else
+    set -- /usr/bin/tmux -L browser -f /etc/a2core-console/tmux.conf new-session -A -s a2core
+fi
+exec /usr/bin/ttyd -i "$socket" -W -O -m 6 -T xterm-256color \
+    -t titleFixed="a2core · Terminal" -t fontSize=16 -t fontFamily="ui-monospace, 'Cascadia Mono', 'Liberation Mono', monospace" \
+    -t cursorBlink=true -t rendererType=canvas -t disableLeaveAlert=true \
+    -t 'theme={"background":"#0a1322","foreground":"#e0ebfa","cursor":"#64e4cf","cursorAccent":"#0a1322","selectionBackground":"#334766","green":"#69dbb0","brightGreen":"#81e5bf","cyan":"#64e4cf","blue":"#96adff","brightBlue":"#b5baff","yellow":"#ffcf89","red":"#ff8e9c"}' \
+    "$@"

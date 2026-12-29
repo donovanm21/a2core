@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Build and provision the private web console through the pinned SSH connection.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/.." && pwd)
+host=${1:?usage: scripts/install-console PHONE_IPV4}
+python3 - "$host" <<'PYTHON'
+import ipaddress, sys
+ip = ipaddress.IPv4Address(sys.argv[1])
+if not any(ip in ipaddress.IPv4Network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')):
+    raise SystemExit('Expected a private IPv4 address')
+if int(ip) % 256 in (0, 255):
+    raise SystemExit('Expected a host on a /24 subnet')
+PYTHON
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
+fs="$cache/fs"
+private="$HOME/.local/share/mobile-linux/private/console"
+mkdir -p "$private"
+stage=$(mktemp -d "$private/stage.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+cd "$stage"
+"$root/scripts/connect" "$host" '
+    set -eu
+    test "$(id -un)" = a2admin
+    nmcli -g GENERAL.CON-UUID device show wlan0
+    nmcli -g IP4.ADDRESS device show wlan0 | head -1
+    nmcli -g connection.uuid connection show a2core-wifi
+    nmcli -e no -g 802-11-wireless.ssid connection show a2core-wifi
+' > connection
+[[ $(wc -l <connection) == 4 && $(sed -n 2p connection) = "$host/24" ]]
+[[ $(head -1 connection) = "$(sed -n 3p connection)" && -n $(sed -n 4p connection) ]]
+head -1 connection > profile
+grep -Eq '^[0-9a-f-]{36}$' profile
+sed -n 4p connection >>profile
+printf '%s\n' "${host%.*}" >>profile
+"$fs/x86_64/sbin/apk.static" --root "$fs/db" --arch aarch64 --no-progress --cache-max-age 720 \
+    fetch --output "$stage" ttyd libwebsockets libwebsockets-evlib_uv libuv tmux libevent nginx
+cp "$root"/console/{*.service,90-a2core-console,bashrc,tmux.conf,network,nginx.conf,terminal,deploy} .
+python3 "$root/console/page.py" ttyd-*.apk > index.html
+cd "$private"
+if [[ ! -s password ]]; then
+    openssl rand -hex 18 > password
+fi
+{ printf a2admin:; openssl passwd -6 -stdin < password; } > "$stage/users"
+if [[ ! -s issuer.key ]]; then
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out issuer.key
+    openssl req -x509 -new -key issuer.key -days 1825 -subj '/CN=A2 Core local console issuer' \
+        -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' -addext 'keyUsage=critical,keyCertSign,cRLSign' -out issuer.crt
+fi
+if [[ ! -s server.key ]]; then
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out server.key
+fi
+openssl req -new -key server.key -subj '/CN=a2core' -out server.csr
+cat > extensions <<END
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:a2core,DNS:a2core.local,IP:$host
+END
+openssl x509 -req -in server.csr -CA issuer.crt -CAkey issuer.key -CAcreateserial -days 180 \
+    -extfile extensions -out server.crt
+openssl verify -CAfile issuer.crt -verify_ip "$host" server.crt
+cp server.crt server.key "$stage/"
+cd "$stage"
+tar -cf - -- *.apk *.service 90-a2core-console bashrc tmux.conf network nginx.conf terminal deploy \
+    index.html profile users server.crt server.key | "$root/scripts/connect" "$host" '
+    set -eu
+    umask 077
+    stage=$(mktemp -d)
+    trap '\''rm -rf "$stage"'\'' EXIT
+    cd "$stage"
+    tar xf -
+    doas -n /bin/sh ./deploy'
+openssl x509 -in server.crt -noout -fingerprint -sha256 | tee "$private/fingerprint.txt"
+printf 'https://%s/\n' "$host"

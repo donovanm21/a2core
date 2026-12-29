@@ -1,0 +1,11 @@
+[Unit]
+Description=Enrolled console app controls
+
+[Socket]
+ListenStream=/run/a2core-manager.sock
+SocketUser=nginx
+SocketMode=0600
+Backlog=8
+
+[Install]
+WantedBy=sockets.target

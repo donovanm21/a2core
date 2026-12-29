@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Build a review candidate with new indexes. No signing, remote writes or reboot.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-}" in
+    --containers) export A2CORE_CONTAINERS=1 ;;
+    "") : ;;
+    *) echo 'Usage: scripts/build-patch [--containers]' >&2; exit 2 ;;
+esac
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
+export A2CORE_PACKAGE_CACHE
+A2CORE_PACKAGE_CACHE=$(mktemp -d "$cache/patch.XXXXXXXX")
+trap 'rm -rf "$A2CORE_PACKAGE_CACHE"' EXIT
+# Reverify the bootstrap binaries under the pinned pmbootstrap public keys.
+for arch in x86_64 aarch64; do
+    mkdir "$A2CORE_PACKAGE_CACHE/$arch"
+    cp "$cache/fs/$arch/apk.apk" "$A2CORE_PACKAGE_CACHE/$arch/"
+done
+scripts/prepare-rootfs --packages-only
+scripts/build-generic
+python3 tests/check_generic_artifact.py
+scripts/security-audit --inventory artifacts/generic/packages.json
+scripts/test-generic --internal
+scripts/test-generic --radio
+if [[ ${A2CORE_CONTAINERS:-0} == 1 ]]; then scripts/test-ab --containers; fi
+scripts/test-rollback
+scripts/test-ab
+echo 'Review the package inventory, kernel and VM results before signing a new version.'

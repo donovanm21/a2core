@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# All disk and identity changes are confined to one disposable VM.
+set -euo pipefail
+umask 077
+mode=${1:-full}
+[[ $mode == full || $mode == --pull || $mode == --containers ]] || exit 2
+root=$(cd "$(dirname "$0")/.." && pwd)
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
+lab=$(mktemp -d "$cache/ab-test.XXXXXXXX")
+echo "Disposable workspace $lab"
+cleanup() {
+    if [[ -n ${feed_pid:-} ]]; then kill "$feed_pid" 2>/dev/null || :; wait "$feed_pid" || :; fi
+    if [[ -n ${pid:-} ]]; then
+        kill "$pid" 2>/dev/null || :
+        wait "$pid" || :
+    fi
+    if [[ ${KEEP_AB_TEST:-0} == 1 ]]; then echo "Retained $lab"; else rm -rf "$lab"; fi
+}
+trap cleanup EXIT
+# Allow an older kernel and matching generic root for the initial and rollback boots.
+from_kernel=${A2CORE_TEST_FROM_KERNEL:-${A2CORE_KERNEL:-}}
+# Two builds can share uname -r but have different board patches. In that
+# case use the trusted older source tree, including its original VM profile.
+from_tree=$(realpath "${A2CORE_TEST_FROM_TREE:-$root}")
+from_args=()
+if [[ -n ${A2CORE_TEST_FROM_ROOT:-} ]]; then
+    from_args=(--test-root "$(realpath "$A2CORE_TEST_FROM_ROOT")")
+fi
+read -r old_kernel _ < <(A2CORE_KERNEL="$from_kernel" bash "$from_tree/kernel/profile.sh")
+read -r new_kernel _ < <(bash "$root/kernel/profile.sh")
+cd "$lab"
+port=${AB_TEST_PORT:-22345}
+[[ $port =~ ^[0-9]{4,5}$ ]] && ((port >= 1024 && port <= 65535)) || exit 2
+forward=
+cpu=cortex-a53
+if [[ $mode != full && -n ${A2CORE_TEST_BROWSER:-} ]]; then
+    ((port <= 63535)) || exit 2
+    export A2CORE_HTTPS_PORT=$((port+2000))
+    forward=",hostfwd=tcp:127.0.0.1:$A2CORE_HTTPS_PORT-:443"
+fi
+if [[ $mode == --pull ]]; then
+    : "${A2CORE_TEST_BROWSER:?Set A2CORE_TEST_BROWSER to Chromium or Brave}"
+    export A2CORE_PULL_ACTION=${A2CORE_PULL_ACTION:-stage}
+    [[ $A2CORE_PULL_ACTION == stage || $A2CORE_PULL_ACTION == upgrade ]] || exit 2
+    cpu=max
+    command -v socat >/dev/null
+    feed_port=$((port+1000))
+    forward+=",guestfwd=tcp:10.0.2.100:$feed_port-cmd:socat STDIO TCP:127.0.0.1:$feed_port"
+fi
+vm=("$cache/a2-build/test-tools/usr/bin/qemu-system-aarch64" -cpu "$cpu" -smp 2 -m 896
+    -nodefaults -display none -monitor none -serial stdio -no-reboot -device virtio-rng-device
+    -netdev "user,id=nic,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22$forward"
+    -device "virtio-net-device,netdev=nic" -bios "$cache/a2-boot/virt-internal/u-boot.bin")
+"${vm[@]}" -machine "virt,dumpdtb=$lab/virt.dtb"
+ssh-keygen -q -t ed25519 -C disposable -f client -N ''
+nmcli --offline con add type ethernet ifname eth0 con-name a2core-wifi ipv4.method auto ipv6.method disabled > profile
+if [[ $mode == --containers ]]; then
+    mkdir release-2  # No second bundle needed for the single-boot test.
+else
+    "$root/scripts/build-ab" --test-dir "$lab" 2
+fi
+A2CORE_KERNEL="$from_kernel" "$from_tree/scripts/build-ab" --test-dir "$lab" "${from_args[@]}" --image 1
+if [[ $mode == --pull ]]; then
+    "$root/scripts/serve-updates" release-2 --config "$lab/feed" --advertise 10.0.2.100 --port "$feed_port" >feed.log 2>&1 &
+    feed_pid=$!
+fi
+truncate -s 8G emmc
+sgdisk -o -n 10:2048:+32M -c 10:BOOT -n 26:4194304:+5544M -c 26:USERDATA emmc
+dd if=a2core-userdata.img of=emmc bs=1M seek=2048 conv=notrunc,sparse status=none
+guest() {
+    ssh -o ControlMaster=auto -o ControlPath=./mux -o ControlPersist=120 -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile=known_hosts -o ConnectTimeout=30 -p "$port" -i client operator@127.0.0.1 "$@"
+}
+boot() {
+    local log="$1.log" expected="$old_kernel"
+    if [[ $3 == 2 ]]; then expected=$new_kernel; fi
+    "${vm[@]}" -machine virt -drive "if=none,id=disk,file=emmc,format=raw" \
+        -device "virtio-blk-device,drive=disk" >"$log" 2>&1 &
+    pid=$!
+    for _ in {1..45}; do
+        kill -0 "$pid" || break
+        if guest true 2>/dev/null; then
+            grep -F "A2CORE: verified slot $2, release $3, state mounted" "$log"
+            guest 'uname -r' | grep -Fx "$expected"
+            guest 'test -b /dev/vda26 && systemctl is-active a2core-assess.timer && cat /etc/a2core-release'
+            return
+        fi
+        sleep 2
+    done
+    tail -24 "$log"
+    exit 1
+}
+stop() {
+    guest 'doas -n systemctl --no-block poweroff'
+    timeout 90 tail --pid="$pid" -f /dev/null
+    wait "$pid"
+    pid=
+}
+identity() {
+    guest 'set -e; hostname; cat /etc/machine-id; cat ~/marker; cat /srv/marker; doas -n sha256sum /etc/a2core-console/users /etc/a2core-console/server.key; readlink /state/identity/localtime'
+}
+boot initial a 1
+if [[ $mode == --containers ]]; then
+    guest 'doas -n /bin/sh -se' < "$root/tests/containers-guest"
+    guest 'doas -n a2core-security'
+    if [[ -n $forward ]]; then
+        {
+            echo '#!/usr/bin/env bash'
+            declare -f guest
+            echo 'port='"$port"'; guest "$@"'
+        } > vm
+        chmod 700 vm
+        python3 "$root/tests/check_generic.py"
+    fi
+    guest 'doas -n python3 -I - before' < "$root/tests/catalog-guest.py"
+    stop
+    boot autostart a 1
+    guest 'doas -n python3 -I - after' < "$root/tests/catalog-guest.py"
+    stop
+    echo 'Container support and app autostart passed on the A/B image.'
+    exit 0
+fi
+guest 'doas -n a2core-update status; echo persistent > ~/marker; echo srv-data | doas -n tee /srv/marker; doas -n ln -sf /usr/share/zoneinfo/Asia/Tokyo /state/identity/localtime'
+if [[ $mode == --pull ]]; then
+    kill -0 "$feed_pid"
+    guest 'doas -n mkdir -p -m 700 /state/updates'
+    for name in url ca.pem; do
+        guest "doas -n tee /state/updates/$name >/dev/null" < "feed/10.0.2.100/$name"
+    done
+    {
+        echo '#!/usr/bin/env bash'
+        declare -f guest
+        echo 'port='"$port"'; guest "$@"'
+    } > vm
+    chmod 700 vm
+    { declare -f guest identity; echo port="$port"; } > identity.sh
+    if ! python3 "$root/tests/check_generic.py"; then
+        tail -15 feed.log
+        guest 'doas -n journalctl -b -u a2core-pull.service -n 18 --no-pager'
+        exit 1
+    fi
+else
+    identity >before
+    guest 'doas -n a2core-update install /state/release-2'
+fi
+if [[ $mode == --pull && $A2CORE_PULL_ACTION == upgrade ]]; then
+    timeout 360 tail --pid="$pid" -f /dev/null
+    wait "$pid"
+    pid=
+else
+    guest 'doas -n a2core-update status' | grep 'b: 2, 2 trial attempts left'
+    stop
+fi
+boot trial b 2
+identity | cmp - before
+guest 'doas -n systemctl start a2core-assess.service && doas -n journalctl -b -u a2core-assess.service --no-pager | tail -18'
+guest 'doas -n a2core-update status' | grep 'b: 2, accepted'
+guest 'doas -n a2core-update rollback'
+stop
+boot fallback a 1
+identity | cmp - before
+guest 'doas -n a2core-update status' | grep 'Running a release 1, highest staged 2'
+if guest 'doas -n a2core-update verify /state/release-2' > replay 2>&1; then exit 1; fi
+grep 'Stale version' replay
+stop
+echo "Signed trial, acceptance, rollback, identity, data and replay checks passed."

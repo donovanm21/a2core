@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Upstream Samsung secondary loader and the ARM64 removable-media EFI loader.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
+build="$cache/a2-boot"
+dest="$root/artifacts/boot-a2corelte"
+mkdir -p "$build" "$dest"
+cd "$build"
+exec 9>build.lock
+flock -n 9 || { echo 'U-Boot build already running' >&2; exit 1; }
+export CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-} SOURCE_DATE_EPOCH=1798243200
+fetch() {
+    local url=$1 file=$2 hash=$3
+    if [[ ! -s $file ]]; then
+        curl -fLsS --retry 3 "$url" -o "$file.tmp"
+        mv "$file.tmp" "$file"
+    fi
+    printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
+}
+source_tree() {
+    local repo=$1 id=$2 file="${1#*/}.tar.gz"
+    fetch "https://codeload.github.com/$repo/tar.gz/$id" "$file" "$3"
+    tar xzf "$file"
+}
+uboot=5508406582f6f7120dce0c4b3059819a41788db2
+dtbtool=ccfd4c628818745c72835bb02f324143ee9dff48
+mkboot=17cea80bd5af64e45cdf9e263cad7555030e0e86
+source_tree u-boot/u-boot "$uboot" 9af5655e09851ece729f4bcdf36ab0c3617dbbbd2ea9f54afa3e1b01b1d589d9
+source_tree dsankouski/dtbtool-exynos "$dtbtool" 81bfdb89446cf3d2b0b34c8c4f38b60ff8819967eadc506d29e9bee11049eed8
+source_tree osm0sis/mkbootimg "$mkboot" 807813ce7f7a4619ff5d6f3c9e0dae88565e377469a2f0e8e2fc521fe481f472
+loader=systemd-boot-262.2-r0.apk
+fetch "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/$loader" "$loader" \
+    49e974bf273e1d9ff3c2670b93079e3771e1a230d367a5ca3d68cb06bbc199f7
+"$cache/fs/x86_64/sbin/apk.static" --root "$cache/fs/db" verify "$build/$loader"
+tar --warning=no-unknown-keyword -xOf "$loader" usr/lib/systemd/boot/efi/systemd-bootaa64.efi > BOOTAA64.EFI
+read -ra cflags <<< "${HOSTCFLAGS:-}"
+read -ra ldflags <<< "${HOSTLDFLAGS:-}"
+cc "${cflags[@]}" "${ldflags[@]}" -O2 "dtbtool-exynos-$dtbtool/dtbtool-exynos.c" -lfdt -o dtbTool-exynos
+cc "${cflags[@]}" "${ldflags[@]}" -O2 -I"mkbootimg-$mkboot" "mkbootimg-$mkboot/mkbootimg.c" \
+    "mkbootimg-$mkboot"/libmincrypt/sha*.c -o mkbootimg
+src="$build/u-boot-$uboot"
+make -C "$src" O="$build/out" exynos-mobile_defconfig
+make -C "$src" O="$build/out" -j"${JOBS:-7}" DEVICE_TREE=exynos/exynos7870-a2corelte
+for flag in TARGET_EXYNOS_MOBILE EFI_LOADER EFI_DT_FIXUP EFI_PARTITION FS_FAT MMC_DW; do
+    grep -qx "CONFIG_$flag=y" out/.config
+done
+test "$(fdtget out/u-boot.dtb / compatible)" = "samsung,a2corelte samsung,exynos7870"
+./dtbTool-exynos -o stub-dt.img out/u-boot.dtb
+./mkbootimg -o u-boot-a2corelte.img --kernel out/u-boot-nodtb.bin --dt stub-dt.img
+python3 "$root/tests/check_boot.py" "$build"
+cp BOOTAA64.EFI u-boot-a2corelte.img out/u-boot.dtb "$dest/"
+cp out/.config "$dest/config"
+(cd "$dest" && sha256sum BOOTAA64.EFI u-boot-a2corelte.img u-boot.dtb config > SHA256SUMS)
+# Exercise the same EFI boot manager on an emulated ARM64 board.
+make -C "$src" O="$build/virt" qemu_arm64_defconfig
+"$src/scripts/config" --file "$build/virt/.config" --set-str BOOTCOMMAND 'bootefi bootmgr'
+make -C "$src" O="$build/virt" olddefconfig
+make -C "$src" O="$build/virt" -j"${JOBS:-7}"

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Offline root filesystem build only.
+set -eu
+cd /mnt
+test -x usr/lib/systemd/user-generators/podman-user-generator
+test ! -s etc/subuid
+test ! -s etc/subgid
+chroot /mnt /bin/busybox addgroup -g 1101 a2apps
+chroot /mnt /bin/busybox adduser -D -H -s /sbin/nologin -h /var/lib/a2apps/home -G a2apps -u 1101 a2apps
+for f in etc/subuid etc/subgid; do echo a2apps:100000:65536 >"$f"; chmod 644 "$f"; done
+mkdir -p usr/local/lib/a2core-apps var/lib/a2apps etc/systemd/user etc/systemd/system/user@1101.service.d
+cp /setup/apps/prepare-store usr/local/lib/a2core-apps/
+cp /setup/apps/a2core-app usr/local/bin/
+chmod 755 usr/local/lib/a2core-apps/prepare-store usr/local/bin/a2core-app
+cp /setup/apps/*.service /setup/apps/*.mount etc/systemd/system/
+cp /setup/apps/store.conf etc/systemd/system/user@1101.service.d/
+chmod 644 etc/systemd/system/user@1101.service.d/store.conf etc/systemd/system/var-lib-a2apps.mount etc/systemd/system/a2core-apps-prepare.service
+for manager in system user; do
+    for unit in podman.socket podman.service podman-auto-update.timer; do
+        ln -sf /dev/null "etc/systemd/$manager/$unit"
+    done
+done
+cp /setup/apps/manager.py usr/local/lib/a2core-apps/
+cp /setup/apps/a2core-manager.socket etc/systemd/system/
+mkdir -p etc/systemd/user/default.target.wants
+cp /setup/apps/a2core-catalog.target etc/systemd/user/
+chmod 644 usr/local/lib/a2core-apps/manager.py etc/systemd/system/a2core-manager.* etc/systemd/system/a2core-apps-boot.service etc/systemd/user/a2core-catalog.target
+ln -s ../a2core-catalog.target etc/systemd/user/default.target.wants/
+chroot /mnt systemctl --root=/ enable a2core-manager.socket a2core-apps-boot.service

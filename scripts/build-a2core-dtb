@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Compile only the A2 Core hardware description. No phone or root access needed.
+set -euo pipefail
+for tool in cpp dtc fdtget curl tar sha512sum; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+done
+
+here=$(cd "$(dirname "$0")/../kernel" && pwd)
+source "$here/sources.sh"
+
+tar -xf "$archive" -C "$work" \
+    linux-"$version"/arch/arm64/boot/dts/exynos/exynos-pinctrl.h \
+    linux-"$version"/arch/arm/boot/dts/samsung/exynos-syscon-restart.dtsi \
+    linux-"$version"/include/dt-bindings linux-"$version"/include/uapi/linux/input-event-codes.h
+tar -xzf "patches-$rev.tar.gz" -C "$work" "mainline-patches-$rev/devicetrees"
+if [[ $version == 6.18.* ]]; then
+    patch -d "$work/mainline-patches-$rev/devicetrees" -p1 --batch --forward --fuzz=0 < "$here/a2core-gpu.patch"
+fi
+# Mirror the kernel's include path for shared 32-bit ARM device tree snippets.
+ln -s linux-"$version"/arch/arm/boot/dts "$work/arm"
+name=exynos7870-a2corelte
+cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+    -I "$work/linux-$version/include" -I "$work/linux-$version/arch/arm64/boot/dts/exynos" -I "$work" \
+    "$work/mainline-patches-$rev/devicetrees/$name.dts" |
+    dtc -I dts -O dtb -o "$work/$name.dtb"
+
+model=$(fdtget "$work/$name.dtb" / model)
+compat=$(fdtget "$work/$name.dtb" / compatible)
+if [[ $model != 'Samsung Galaxy A2 Core' || $compat != 'samsung,a2corelte samsung,exynos7870' ]]; then
+    echo "Unexpected device tree: $model ($compat)" >&2
+    exit 1
+fi
+mv "$work/$name.dtb" "$name.dtb"
+printf '%s (%s)\n%s\n' "$model" "$compat" "$PWD/$name.dtb"

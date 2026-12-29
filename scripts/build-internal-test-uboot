@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# This U-Boot runs ONLY on QEMU. Map the simulated USERDATA with the same
+# linear blkmap command used by Exynos, substituting virtio for MMC.
+set -euo pipefail
+build="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux/a2-boot"
+src="$build/u-boot-5508406582f6f7120dce0c4b3059819a41788db2"
+out="$build/virt-internal"
+export CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-} SOURCE_DATE_EPOCH=1798243200
+exec 9>"$build/build.lock"
+flock -n 9 || { echo 'U-Boot build already running' >&2; exit 1; }
+# blkmap length is hexadecimal (5544 MiB). Backing sector is decimal.
+cmd='virtio scan; blkmap create root; blkmap map root 0 ad4000 linear virtio 0 4194304; bootefi bootmgr'
+make -C "$src" O="$out" qemu_arm64_defconfig
+"$src/scripts/config" --file "$out/.config" --set-str BOOTCOMMAND "$cmd"
+make -C "$src" O="$out" olddefconfig
+make -C "$src" O="$out" -j"${JOBS:-7}"
+grep -Fx "CONFIG_BOOTCOMMAND=\"$cmd\"" "$out/.config"

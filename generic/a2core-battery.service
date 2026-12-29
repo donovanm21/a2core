@@ -1,0 +1,21 @@
+[Unit]
+Description=A2 Core battery and temperature watchdog
+After=local-fs.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/a2core-battery
+ExecStart=/usr/bin/python3 -B /usr/local/lib/a2core-console/battery.py
+RuntimeDirectory=a2core-battery
+UMask=0022
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+NoNewPrivileges=yes
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

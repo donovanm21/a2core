@@ -1,0 +1,36 @@
+#!/bin/sh
+# Offline builder only. Do not generate device credentials in this VM.
+set -eu
+cd /mnt
+conf=etc/a2core-console
+lib=usr/local/lib/a2core-console
+mkdir -p "$conf" "$lib" usr/local/bin usr/local/share/a2core-console etc/NetworkManager/dispatcher.d/pre-down.d
+cp /setup/generic/bashrc /setup/generic/tmux.conf /setup/generic/nginx.conf "$conf/"
+mkdir -p etc/systemd/resolved.conf.d
+cp /setup/generic/80-a2core-mdns.conf etc/systemd/resolved.conf.d/
+chmod 644 etc/systemd/resolved.conf.d/80-a2core-mdns.conf
+cp /setup/generic/hostname /setup/generic/network /setup/generic/terminal /setup/generic/first-boot "$lib/"
+cp /setup/generic/console-login usr/local/bin/
+cp /setup/generic/a2core-security usr/local/bin/
+cp /setup/generic/10-a2core-ssh.conf etc/ssh/sshd_config.d/
+cp /setup/generic/*.py "$lib/"
+cp /setup/generic/dashboard.html /setup/generic/wifi.html /setup/generic/index.html usr/local/share/a2core-console/
+cp /setup/generic/*.service etc/systemd/system/
+cp /setup/generic/a2core-security.timer etc/systemd/system/
+cp /setup/generic/90-a2core-console etc/NetworkManager/dispatcher.d/
+chmod 755 "$lib"/* usr/local/bin/console-login etc/NetworkManager/dispatcher.d/90-a2core-console
+chmod 755 usr/local/bin/a2core-security
+chmod 644 etc/systemd/system/a2core-security.timer etc/ssh/sshd_config.d/10-a2core-ssh.conf
+chmod 644 "$conf"/* usr/local/share/a2core-console/*.html etc/systemd/system/a2core-*.service
+ln -s ../90-a2core-console etc/NetworkManager/dispatcher.d/pre-down.d/90-a2core-console
+ln -s starter "$conf/users"
+rm -f etc/ssh/ssh_host_*key*
+# The offline add of individual APKs creates checksum constraints. Keep
+# these packages tracked by name so future security builds can resolve fixes.
+sed -i 's/^\([a-zA-Z0-9_.+-]*\)><Q1.*$/\1/' etc/apk/world
+for unit in nginx dnsmasq ttyd nftables rtkit-daemon; do
+    ln -sf /dev/null "etc/systemd/system/$unit.service"
+done
+rm -f etc/systemd/system/multi-user.target.wants/rtkit-daemon.service
+chroot /mnt systemctl --root=/ enable a2core-status.service a2core-firewall.service a2core-security.timer
+chroot /mnt systemctl --root=/ enable a2core-battery.service a2core-charger.service systemd-timesyncd.service a2core-wifi.service a2core-identity.service a2core-console.service

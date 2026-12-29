@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Disposable ARM64 VM. Only loopback clients can reach the synthetic LAN.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/kernel/profile.sh"
+base="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux/a2-build"
+out="$root/artifacts/generic"
+(cd "$out" && sha256sum -c a2core.ext4.sha256)
+work=$(mktemp -d "$out/vm.XXXXXXXX")
+# shellcheck disable=SC2329 # EXIT trap
+cleanup() {
+    if [[ -n ${pid:-} ]]; then
+        kill "$pid" 2>/dev/null || :
+        wait "$pid" || :
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+mode=${1:-console}
+port=22341
+name=a2core-wifi
+profile_file=a2core
+if [[ $mode == --radio ]]; then
+    port=22342
+    name=lab-ethernet
+    profile_file=lab
+elif [[ $mode == --internal ]]; then
+    port=22343
+elif [[ $mode == --containers ]]; then
+    port=22348
+elif [[ $mode != console ]]; then
+    echo 'Usage: scripts/test-generic [--internal|--radio|--containers]' >&2
+    exit 2
+fi
+cd "$work"
+if [[ $mode == --internal ]]; then
+    (cd "$out" && sha256sum -c a2core-userdata.simg.sha256)
+    simg2img "$out/a2core-userdata.simg" userdata
+    dd if=userdata of=disk bs=1M skip=129 count=5414 conv=sparse status=none
+else
+    cp --sparse=always "$out/a2core.ext4" disk
+fi
+for file in /home/operator/.ssh/authorized_keys /etc/ssh/ssh_host_ed25519_key /etc/a2core-console/{server.key,starter,setup-code} /etc/NetworkManager/system-connections/a2core.nmconnection /home/a2admin; do
+    if debugfs -R "stat $file" disk 2>/dev/null | grep '^Inode:'; then
+        echo "unexpected private file $file"; exit 1
+    fi
+done
+debugfs -R 'cat /etc/passwd' disk 2>/dev/null | grep '^operator:'
+ssh-keygen -q -t ed25519 -C disposable -f client -N ''
+nmcli --offline con add type ethernet ifname eth0 con-name "$name" ipv4.method auto ipv6.method disabled > profile
+# Substitute virtio ethernet only on the disposable copy.
+if [[ $mode != --radio ]]; then
+    for path in /usr/local/lib/a2core-console/{network,firewall.py,status.py} /etc/NetworkManager/dispatcher.d/90-a2core-console; do
+        debugfs -R "cat $path" disk 2>/dev/null | sed s/wlan0/eth0/g > script
+        debugfs -w -R "rm $path" disk 2>/dev/null
+        debugfs -w -R "write script $path" disk 2>/dev/null
+        debugfs -w -R "set_inode_field $path mode 0100755" disk 2>/dev/null
+    done
+else
+    # Preserve the test harness's separate Ethernet SSH connection and shorten the outage timer.
+    path=/usr/local/lib/a2core-console/firewall.py
+    debugfs -R "cat $path" disk 2>/dev/null | sed '/iifname "lo" accept/a\        iifname "eth0" udp sport 67 udp dport 68 accept\n        iifname "eth0" tcp dport 22 accept' > script
+    debugfs -w -R "rm $path" disk 2>/dev/null
+    debugfs -w -R "write script $path" disk 2>/dev/null
+    debugfs -w -R "set_inode_field $path mode 0100755" disk 2>/dev/null
+    path=/usr/local/lib/a2core-console/wifi.py
+    debugfs -R "cat $path" disk 2>/dev/null | sed "s/,'sshd.service'//g; s/GRACE = 180/GRACE = 10/" > script
+    debugfs -w -R "rm $path" disk 2>/dev/null
+    debugfs -w -R "write script $path" disk 2>/dev/null
+    debugfs -w -R "set_inode_field $path mode 0100755" disk 2>/dev/null
+    cp "$base/$kernel_dir/linux-$version/drivers/net/wireless/virtual/"mac80211_hwsim.{c,h} .
+    echo 'obj-m += mac80211_hwsim.o' >Makefile
+    make -s -C "$base/$kernel_dir/linux-$version" O="$base/$kernel_dir/out" M="$work" ARCH=arm64 LLVM=1 modules
+    fs="$base/../fs"
+    "$fs/x86_64/sbin/apk.static" --root "$(realpath "$fs/db")" --arch aarch64 --no-progress --cache-max-age 720 fetch --output "$work" iw
+fi
+python3 - "$root" "$profile_file" <<'PY'
+import runpy, sys
+put = runpy.run_path(sys.argv[1]+'/scripts/provision-generic')['put']
+put('disk','profile','/etc/NetworkManager/system-connections/'+sys.argv[2]+'.nmconnection')
+put('disk','client.pub','/home/operator/.ssh/authorized_keys',1000)
+PY
+qemu="$base/test-tools/usr/bin/qemu-system-aarch64"
+vm=(-cpu cortex-a53 -smp 2 -m 896 -nodefaults -display none -monitor none -serial stdio
+    -device virtio-rng-device -netdev "user,id=nic,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22,hostfwd=tcp:127.0.0.1:$((port+2000))-:443"
+    -device "virtio-net-device,netdev=nic")
+if [[ $mode == --internal ]]; then
+    truncate -s 8G emmc
+    sgdisk -o -n 10:2048:+32M -c 10:BOOT -n 26:4194304:+5544M -c 26:USERDATA emmc
+    dd if="$root/artifacts/boot-a2corelte/u-boot-a2corelte.img" of=emmc bs=1M seek=1 conv=notrunc status=none
+    dd if=userdata of=emmc bs=1M seek=2048 count=129 conv=sparse,notrunc status=none
+    dd if=userdata of=emmc bs=1M seek=7591 skip=5543 count=1 conv=sparse,notrunc status=none
+    dd if=disk of=emmc bs=1M seek=2177 conv=sparse,notrunc status=none
+    vm+=(-bios "$base/../a2-boot/virt-internal/u-boot.bin")
+    "$qemu" "${vm[@]}" -machine "virt,dumpdtb=$work/virt.dtb"
+    esp="emmc@@$((2049*1048576))"
+    mcopy -o -i "$esp" virt.dtb ::/dtbs/exynos/exynos7870-a2corelte.dtb
+    mcopy -o -i "$esp" "$base/$kernel_dir/Image.virt" ::/linux.efi
+    mtype -i "$esp" ::/loader/entries/a2core.conf | sed 's/^options /options systemd.mask=systemd-hwdb-update.service net.ifnames=0 /' >virt.conf
+    mcopy -o -i "$esp" virt.conf ::/loader/entries/a2core.conf
+    vm+=(-drive "if=none,id=disk,file=emmc,format=raw")
+else
+    vm+=(-kernel "$base/$kernel_dir/Image.virt" -append 'console=ttyAMA0 systemd.mask=systemd-hwdb-update.service net.ifnames=0 root=/dev/vda rootwait rw panic=1'
+         -drive "if=none,id=disk,file=disk,format=raw")
+fi
+"$qemu" "${vm[@]}" -machine virt -device "virtio-blk-device,drive=disk" > "$out/test-$port.log" 2>&1 &
+pid=$!
+cat > vm <<'SH'
+#!/bin/sh
+exec ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=known_hosts -o ConnectTimeout=20 -p 22341 -i client operator@127.0.0.1 "$@"
+SH
+sed -i "s/-p 22341/-p $port/" vm
+chmod 700 vm
+echo "Test workspace $work"
+for _ in {1..80}; do
+    kill -0 "$pid" || { tail "$out/test-$port.log"; exit 1; }
+    if ./vm true 2>/dev/null; then
+        ./vm 'systemctl is-active a2core-identity a2core-console a2core-terminal sshd; systemctl --failed --no-legend; doas -n sshd.pam -t; ip -4 route'
+        if [[ $mode == --internal ]]; then
+            ./vm 'test -d /sys/firmware/efi && grep -F /dev/vda26 /sys/class/block/loop0/loop/backing_file'
+            grep -F 'A2CORE: verified nested ext4' "$out/test-$port.log"
+        fi
+        if [[ $mode == --containers ]]; then
+            ./vm 'doas -n /bin/sh -se' < "$root/tests/containers-guest"
+        elif [[ $mode == --radio ]]; then
+            tar cf - iw-*.apk mac80211_hwsim.ko -C "$root/tests" radio-guest | ./vm 'mkdir /tmp/radios && cd /tmp/radios && tar xf - && doas -n /bin/sh ./radio-guest'
+        else
+            ./vm 'doas -n /bin/sh -se' < "$root/tests/security-guest"
+            A2CORE_HTTPS_PORT=$((port+2000)) python3 "$root/tests/check_generic.py"
+        fi
+        if [[ $mode == --internal ]]; then
+            # Simulate the dashboard's completed hold only inside the disposable VM.
+            # Keep the production unit's exit handling and privileged stop hook.
+            ./vm 'doas -n /bin/sh -s' <<'GUEST'
+set -eu
+test -e /sys/class/block/loop0/loop/backing_file
+dir=/run/systemd/system/a2core-screen.service.d
+mkdir -p "$dir"
+cat > "$dir/virtual-buttons.conf" <<'UNIT'
+[Unit]
+ConditionPathExists=
+[Service]
+ExecStartPre=
+ExecStart=
+ExecStart=/bin/sh -c "sleep 2; exit 42"
+UNIT
+systemctl daemon-reload
+systemctl start --no-block a2core-screen
+GUEST
+        elif [[ $mode == console ]]; then
+            # Only redirect the gauge in the disposable virtio guest. Exercise
+            # the packaged service's sandbox, timer and actual poweroff request.
+            ./vm 'doas -n /bin/sh -s' <<'GUEST'
+set -eu
+test -b /dev/vda
+test ! -e /sys/class/power_supply/s2mu005-fg
+systemctl is-active --quiet a2core-battery
+grep '^sensor 0$' /run/a2core-battery/status
+mkdir /run/mock-gauge
+echo 50 > /run/mock-gauge/capacity
+echo 450 > /run/mock-gauge/temp
+echo -80000 > /run/mock-gauge/current_now
+sed -i 's|/sys/class/power_supply/s2mu005-fg|/run/mock-gauge|' /usr/local/lib/a2core-console/battery.py
+systemctl restart a2core-battery
+for i in $(seq 1 15); do
+    if grep -E '^heat [1-9][0-9]*$' /run/a2core-battery/status 2>/dev/null; then exit 0; fi
+    sleep 1
+done
+exit 1
+GUEST
+        fi
+        if [[ $mode == --internal || $mode == console ]]; then
+            for _ in {1..90}; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 1
+            done
+            grep -F 'Power down' "$out/test-$port.log" || { tail -20 "$out/test-$port.log"; exit 1; }
+        fi
+        exit
+    fi
+    sleep 2
+done
+tail -30 "$out/test-$port.log"
+exit 1

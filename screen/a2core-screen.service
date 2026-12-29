@@ -1,0 +1,26 @@
+[Unit]
+Description=A2 Core server status display
+ConditionPathExists=/dev/fb0
+After=systemd-vconsole-setup.service
+Conflicts=getty@tty1.service
+
+[Service]
+DynamicUser=yes
+StateDirectory=a2core-screen
+SupplementaryGroups=video input
+Environment=TZ=UTC
+ExecStartPre=-+/usr/sbin/modprobe a2core_backlight
+ExecStartPre=-+/usr/bin/chgrp video /sys/class/backlight/a2core/brightness
+ExecStartPre=-+/usr/bin/chmod 0664 /sys/class/backlight/a2core/brightness
+ExecStartPre=+/usr/local/bin/a2core-screen --graphics
+ExecStart=/usr/local/bin/a2core-screen
+SuccessExitStatus=42
+ExecStopPost=+/usr/local/bin/a2core-screen --finish
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

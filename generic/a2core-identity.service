@@ -1,0 +1,12 @@
+[Unit]
+Description=Initialize this phone's SSH, HTTPS and setup credentials
+Before=NetworkManager.service sshd.service a2core-console.service a2core-terminal.service a2core-screen.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/a2core-console/hostname
+ExecStart=/usr/local/lib/a2core-console/first-boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

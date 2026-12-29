@@ -1,0 +1,17 @@
+[Unit]
+Description=Wi-Fi onboarding and recovery hotspot
+After=NetworkManager.service a2core-identity.service
+Requires=NetworkManager.service a2core-identity.service
+
+[Service]
+ExecStart=/usr/bin/python3 -B /usr/local/lib/a2core-console/wifi.py
+RuntimeDirectory=a2core-wifi
+UMask=0077
+Restart=always
+RestartSec=6
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

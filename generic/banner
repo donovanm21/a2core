@@ -1,0 +1,5 @@
+printf '\n\033[1;36mA2 Core Linux  /  Server console\033[0m\n'
+printf '  console-login    Change your web username and password\n'
+printf '  doas COMMAND     Run an administrative command\n'
+printf '  exit             Close this shell\n\n'
+printf 'Your Linux and SSH username stays operator. SSH accepts keys only.\n\n'

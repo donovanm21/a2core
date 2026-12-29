@@ -1,0 +1,30 @@
+[Unit]
+Description=A2 Core web console status snapshots
+After=a2core-identity.service NetworkManager.service
+Requires=a2core-identity.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+RuntimeDirectory=a2core-status
+RuntimeDirectoryMode=0755
+UMask=0022
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/a2core-console/status.py
+Restart=on-failure
+RestartSec=5
+Environment=LC_ALL=C
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+MemoryMax=64M
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

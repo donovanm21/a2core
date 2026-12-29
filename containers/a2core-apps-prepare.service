@@ -1,0 +1,9 @@
+[Unit]
+Description=Prepare the bounded A2 Core container store
+RequiresMountsFor=/srv
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/sbin/modprobe overlay
+ExecStart=/usr/local/lib/a2core-apps/prepare-store
+TimeoutStartSec=180

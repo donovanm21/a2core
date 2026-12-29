@@ -1,0 +1,7 @@
+[Unit]
+Description=Assess this A2 Core boot once
+[Timer]
+OnBootSec=75s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target

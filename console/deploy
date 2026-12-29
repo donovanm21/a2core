@@ -1,0 +1,20 @@
+#!/bin/sh
+# Run as root on the A2 Core with the private installation bundle as cwd.
+set -eu
+apk --no-network --repositories-file /dev/null add ./*.apk
+conf=/etc/a2core-console
+lib=/usr/local/lib/a2core-console
+install -d -m 755 "$conf" "$lib" /usr/local/share/a2core-console
+install -m 644 bashrc tmux.conf nginx.conf server.crt profile "$conf/"
+install -m 640 -g nginx users server.key "$conf/"
+install -m 755 terminal network "$lib/"
+install -m 644 index.html /usr/local/share/a2core-console/
+install -m 644 *.service /etc/systemd/system/
+install -m 755 90-a2core-console /etc/NetworkManager/dispatcher.d/
+ln -sfn ../90-a2core-console /etc/NetworkManager/dispatcher.d/pre-down.d/90-a2core-console
+systemctl daemon-reload
+systemctl enable a2core-console.service
+systemctl restart a2core-terminal.service
+systemctl restart a2core-console.service
+sleep 1
+systemctl is-active a2core-terminal.service a2core-console.service

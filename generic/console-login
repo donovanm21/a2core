@@ -1,0 +1,64 @@
+#!/bin/bash -p
+# Run by the setup-only terminal, or explicitly from an enrolled shell.
+set -eu
+if (( EUID != 0 )); then
+    exec /usr/bin/doas -n /usr/local/bin/console-login "$@"
+fi
+umask 077
+export LC_ALL=C
+cd /etc/a2core-console
+if [[ ${1:-} == --setup ]]; then
+    [[ -L users && -s setup-code ]] || exit 1
+    printf '\n\033[1;36mA2 Core  /  First login\033[0m\n\n'
+    echo 'Check the certificate fingerprint on the phone.'
+    echo 'Enter its setup code, then choose your own web login.'
+    echo 'No shell is available until setup is complete.'
+    echo 'Later, type console-login to change your web login again.'
+    echo
+    IFS= read -r -s -t 120 -p 'Phone code: ' code
+    echo
+    if [[ -z $code || ${code,,} != "$(cat setup-code)" ]]; then
+        echo 'Incorrect code. Reconnect and try again.'
+        sleep 5
+        exit 1
+    fi
+    unset code
+else
+    [[ $# == 0 && ! -L users && -s users ]] || exit 1
+fi
+echo 'Saving will disconnect all browser terminals and end their jobs.'
+while :; do
+    IFS= read -r -t 120 -p 'Web username [operator]: ' user
+    user=${user:-operator}
+    [[ $user =~ ^[a-z][a-z0-9_-]{0,30}$ ]] && break
+    echo 'Start with a lowercase letter. Use up to 31 letters, digits, _ or -.'
+done
+while :; do
+    IFS= read -r -s -t 120 -p 'New password (12-72 printable ASCII characters): ' pass
+    echo
+    if [[ ! $pass =~ ^[[:print:]]{12,72}$ || $pass == a2core-setup ]]; then
+        echo 'Choose a different password of the indicated length.'
+        continue
+    fi
+    IFS= read -r -s -t 120 -p 'Confirm password: ' confirm
+    echo
+    [[ $confirm == "$pass" ]] && break
+    echo 'Passwords did not match.'
+done
+hash=$(printf '%s\n' "$pass" | openssl passwd -6 -stdin)
+unset pass confirm
+[[ $hash == '$6$'* ]]
+# Serialize competing submissions and refuse any stale setup session.
+mkdir /run/a2core-login.lock || exit 1
+trap 'rm -f users.next; rmdir /run/a2core-login.lock' EXIT
+if [[ ${1:-} == --setup && ! -L users ]]; then exit 1; fi
+printf '%s:%s\n' "$user" "$hash" > users.next
+chown root:nginx users.next
+chmod 640 users.next
+mv -f users.next users
+rm -f setup-code starter
+echo "Saved. Reopen the page and sign in as $user in a new private window."
+sleep 2
+rmdir /run/a2core-login.lock
+trap - EXIT
+systemctl --no-block restart a2core-terminal.service

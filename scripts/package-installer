@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Package only the reusable images, guides and installer. No USB access.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+python3 tests/check_generic_artifact.py
+./scripts/install-phone --check
+work=$(mktemp -d "$PWD/artifacts/kit.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+kit=a2core-installer
+source_dir=artifacts/generic
+case ${1:-} in
+    "") ;;
+    --ab)
+        kit=a2core-ab-installer
+        source_dir=artifacts/ab
+        python3 tests/check_ab_artifact.py ;;
+    *) echo "Usage: package-installer [--ab]" >&2; exit 2 ;;
+esac
+mkdir -p "$work/$kit"
+files=(INSTALL.md generic/README.md scripts/install-phone scripts/70-a2core-usb.rules
+       artifacts/boot-a2corelte/u-boot-a2corelte.img
+       artifacts/generic/a2core-userdata.simg{,.sha256})
+for file in "${files[@]}"; do
+    install -Dm0644 "${file/artifacts\/generic/$source_dir}" "$work/$kit/$file"
+done
+if debugfs -R 'cat /etc/apk/world' artifacts/generic/a2core.ext4 2>/dev/null | grep -Fx 'podman' >/dev/null; then
+    install -Dm0644 containers/README.md "$work/$kit/containers/README.md"
+    install -Dm0644 tests/containers-guest "$work/$kit/tests/containers-guest"
+fi
+if [[ $kit == a2core-ab-installer ]]; then
+    cp MAINTENANCE.md "$work/$kit/"
+    sed -i -e 's/a2core-installer/a2core-ab-installer/g' \
+        -e 's|In the project checkout, just run .*|Run the check from the extracted A/B kit. The project checkout selects the single-root image.|' \
+        "$work/$kit/INSTALL.md"
+    sed -i '1i> **Experimental A/B fresh installation.** This erases USERDATA. Read MAINTENANCE.md before use.\n' "$work/$kit/INSTALL.md"
+fi
+chmod 0755 "$work/$kit/scripts/install-phone"
+grep '  u-boot-a2corelte.img$' artifacts/boot-a2corelte/SHA256SUMS > "$work/$kit/artifacts/boot-a2corelte/SHA256SUMS"
+(
+    cd "$work"
+    "./$kit/scripts/install-phone" --check
+    tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX' -cf - "$kit" |
+        gzip -n -1 > "$kit.tar.gz"
+    sha256sum "$kit.tar.gz" > "$kit.tar.gz.sha256"
+)
+mv "$work/$kit.tar.gz" "$work/$kit.tar.gz.sha256" artifacts/
+(cd artifacts && sha256sum -c "$kit.tar.gz.sha256")

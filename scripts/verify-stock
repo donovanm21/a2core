@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Offline checks for this SM-A260F recovery set. Never connects to a device."""
+from pathlib import Path
+import hashlib
+import re
+import shutil
+import struct
+import subprocess
+import tarfile
+
+base = Path.home() / ".local/share/mobile-linux/recovery/SM-A260F/A260FXXSEAUJ2"
+lz4 = shutil.which("lz4") or Path.home() / ".cache/mobile-linux/stock/tools/usr/bin/lz4"
+roles = {
+    "BL_A260FXXSEAUJ2_": {"sboot.bin.lz4", "cm.bin.lz4"},
+    "AP_A260FXXSEAUJ2_": {"boot.img.lz4", "recovery.img.lz4", "system.img.lz4", "vendor.img.lz4"},
+    "CP_A260FJVSEAUI1_": {"modem.bin"},
+    "CSC_OMC_OJM_A260FOJMEAUI2_": {"A2CORELTE_MEA_OPEN.pit", "odm.img.lz4"},
+    "HOME_CSC_OMC_OJM_A260FOJMEAUI2_": {"odm.img.lz4"},
+}
+
+
+def require(ok, context):
+    if not ok:
+        raise SystemExit(f"Stock verification failed for {context}")
+
+
+def check_odin(path):
+    # Odin packages may include a build-info trailer before the MD5 line.
+    with path.open("rb") as f:
+        f.seek(-512, 2)
+        footer = re.search(rb'([0-9a-f]{32})  ([a-zA-Z0-9_.]+)\n?\Z', f.read())
+        require(footer and footer[2].decode() == path.stem, path.name)
+        remaining = f.tell() - len(footer[0])
+        f.seek(0)
+        digest = hashlib.md5(usedforsecurity=False)
+        while remaining:
+            chunk = f.read(min(remaining, 1024 * 1024))
+            require(chunk, path.name)
+            digest.update(chunk)
+            remaining -= len(chunk)
+        require(digest.hexdigest().encode() == footer[1], path.name)
+
+
+def check_image(name, data):
+    require(data == (base / "images" / name).read_bytes(), name)
+    limit = {"boot.img": 32, "recovery.img": 38}[name]
+    require(0 < len(data) <= limit * 1024**2, name)
+    require(data.startswith(b"ANDROID!") and b"SEANDROIDENFORCE" in data[-1024:], name)
+    require(b"3.18.91-15641782-QB44375507" in data, name)
+
+
+def check_layout(data):
+    magic, count = struct.unpack_from("<II", data)
+    require(magic == 0x12349876 and len(data) >= 28 + 132 * count, "PIT format")
+    parts = {}
+    for entry in struct.iter_unpack("<9I32s32s32s", data[28:28 + count * 132]):
+        parts[entry[9].rstrip(b"\0")] = (entry[2], entry[6])
+    require(parts[b"BOOT"] == (10, 65536) and parts[b"RECOVERY"] == (11, 77824), "PIT sizes")
+    require(parts[b"USERDATA"][0] == 26 and parts[b"SYSTEM"][0] == 18, "PIT IDs")
+
+
+def main():
+    subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=base, check=True)
+    for prefix, expected in roles.items():
+        paths = list((base / "odin").glob(prefix + "*.tar.md5"))
+        require(len(paths) == 1, prefix)
+        check_odin(paths[0])
+        with tarfile.open(paths[0], "r:") as archive:
+            require(expected.issubset(archive.getnames()), prefix)
+            for item in archive:
+                if item.name == "A2CORELTE_MEA_OPEN.pit":
+                    check_layout(archive.extractfile(item).read())
+                if not item.name.endswith(".lz4"):
+                    continue
+                name = item.name[:-4]
+                keep = name in ("boot.img", "recovery.img")
+                with subprocess.Popen([lz4, "-dqc"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE if keep else subprocess.DEVNULL) as proc:
+                    if keep:
+                        data, _ = proc.communicate(archive.extractfile(item).read())
+                        check_image(name, data)
+                    else:
+                        shutil.copyfileobj(archive.extractfile(item), proc.stdin, 1024 * 1024)
+                        proc.stdin.close()
+                    require(proc.wait() == 0, item.name)
+        print("Verified", prefix.rstrip("_"))
+
+
+if __name__ == "__main__":
+    main()

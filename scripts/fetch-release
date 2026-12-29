@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Download a numbered GitHub release for the existing private HTTPS feed."""
+import argparse
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+URL = 'https://github.com/donovanm21/a2core/releases/download'
+api = runpy.run_path(str(ROOT/'updates/a2core-update'))
+
+
+def download(version, path, limit):
+    subprocess.run(['curl', '--disable', '--fail', '--silent', '--show-error',
+                    '--location', '--proto', '=https', '--proto-redir', '=https',
+                    '--max-filesize', str(limit), '--output', path,
+                    f'{URL}/v{version}/{path.name}'], check=True)
+
+
+def fetch(version, pub, base):
+    if not 0 < version < 10**9:
+        raise ValueError('Expected a positive release number up to nine digits')
+    if not pub.is_file():
+        raise ValueError('Provide the independently trusted release public key')
+    dest = base/f'release-{version}'
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(f'Already present: {dest}')
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        src = Path(tmp)
+        download(version, src/'manifest.json', 8192)
+        download(version, src/'manifest.sig', 128)
+        manifest = api['signed_manifest'](src, pub, 'sm-a260f')
+        if manifest['version'] != version:
+            raise ValueError('Signed version differs from GitHub tag')
+        for name in api['FILES']:
+            limit = api['ROOT_SIZE'] if name == 'root.gz' else 48 * api['MIB']
+            download(version, src/name, limit)
+        checked = src/'verified'
+        checked.mkdir()
+        data = api['verified'](src, checked, pub, 'sm-a260f')
+        api['root_stream'](checked/'root.gz', data['root'])
+        checked.rename(dest)
+    return dest
+
+
+if __name__ == '__main__':
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('version', type=int, help='integer N from tag vN')
+    cli.add_argument('--pub', type=Path, required=True, help='trusted Ed25519 public key')
+    args = cli.parse_args()
+    os.umask(0o077)
+    try:
+        print('Verified', fetch(args.version, args.pub, ROOT/'artifacts/github'))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+        cli.error(str(exc))

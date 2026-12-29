@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Read build-target details from one USB-connected Samsung running Android.
+set -euo pipefail
+
+adb_bin=${ADB:-adb}
+if ! command -v "$adb_bin" >/dev/null; then
+    echo 'Install Android Platform Tools or set ADB to the adb executable.' >&2
+    exit 1
+fi
+
+# Use only the USB transport. Keep device serial numbers out of the report.
+if ! state=$(timeout 10 "$adb_bin" -d get-state 2>&1); then
+    case "$state" in
+        *unauthorized*) echo 'USB debugging needs approval on the phone.' ;;
+        *'no permissions'*) echo 'Check Android USB permissions on the host.' ;;
+        *'more than one'*) echo 'Connect only the target phone over USB.' ;;
+        *) echo 'No usable USB debugging connection. Check power, cable and USB debugging.' ;;
+    esac >&2
+    exit 1
+fi
+# A newly started adb server also prints startup messages.
+if [[ ${state##*$'\n'} != device ]]; then
+    echo 'Wait for Android to finish booting and unlock the screen.' >&2
+    exit 1
+fi
+
+# Query only these properties. Never dump the full Android property list.
+timeout 15 "$adb_bin" -d shell '
+    case "$(getprop ro.product.manufacturer)" in
+        samsung|Samsung|SAMSUNG) ;;
+        *) echo "Expected a Samsung phone." >&2; exit 1 ;;
+    esac
+    for key in ro.product.model ro.product.device ro.product.name \
+        ro.soc.model ro.board.platform ro.hardware ro.product.cpu.abilist \
+        ro.build.version.release ro.bootloader ro.boot.flash.locked \
+        ro.boot.verifiedbootstate; do
+        value=$(getprop "$key")
+        printf "%s=%s\n" "$key" "${value:-unknown}"
+    done
+    printf "kernel=%s\n" "$(uname -r)"
+'

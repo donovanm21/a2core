@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Set up Wi-Fi · A2 Core</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0a1322;color:#f1f6ff;font:17px/1.5 system-ui,sans-serif;color-scheme:dark}
+main{margin:3vh auto;padding:24px;max-width:460px}
+small{font-weight:700;color:#64e4cf;letter-spacing:2px}h1{font-size:34px;letter-spacing:-1px;line-height:1.2;margin:16px 0}
+p{color:#b2c3db;margin:0 0 32px}label{display:block;font-weight:550;font-size:15px}
+input,select,button{display:block;border:1px solid #354c68;font:inherit;font-size:17px;border-radius:10px;padding:14px;width:100%;background:#112139;margin:8px 0 24px}
+input:focus,select:focus{outline:2px solid #64e4cf}button{margin-top:32px;border:none;background:#64e4cf;color:#0a1322;font-weight:700;cursor:pointer}
+footer,.hint{font-size:14px;color:#abbcd6}
+</style>
+<main>
+<small>A2 CORE &nbsp; / &nbsp; WI-FI</small>
+<h1>Connect your phone</h1>
+<p>Enter the name and password of your 2.4 GHz WPA2 network.</p>
+<!--error-->
+<form method="post" autocomplete="off">
+<label>Network name<input required name="ssid" maxlength="32" autocapitalize="none" spellcheck="false"></label>
+<label>Wi-Fi password<input required name="password" type="password" minlength="8" maxlength="63" autocomplete="new-password"></label>
+<label>Time zone<select name="timezone" required><!--zones--></select></label>
+<div class="hint">Choose a nearby city. The clock syncs over the internet. Your location stays private.</div>
+<button>Connect to Wi-Fi</button>
+</form>
+<footer>Once the hotspot closes, join the same network and open the address on your phone.</footer>
+</main></html>

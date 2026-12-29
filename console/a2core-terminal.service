@@ -1,0 +1,15 @@
+[Unit]
+Description=A2 Core persistent web terminal
+
+[Service]
+User=a2admin
+WorkingDirectory=/home/a2admin
+RuntimeDirectory=a2core-terminal
+RuntimeDirectoryMode=0710
+UMask=0007
+Environment=LANG=C.UTF-8
+Environment=TZ=UTC
+Environment=SHELL=/bin/bash
+ExecStart=/usr/local/lib/a2core-console/terminal
+Restart=on-failure
+RestartSec=3

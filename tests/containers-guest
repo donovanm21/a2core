@@ -1,0 +1,132 @@
+#!/bin/sh
+# Run as root in the release VM or via a pinned SSH session on the test phone.
+# Only the temporary test Quadlet, locally built image and test container are removed.
+set -eu
+umask 022
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+test "$(id -u)" = 0
+test "$(uname -m)" = aarch64
+test "$(id -u a2apps)" = 1101
+test -x /usr/lib/systemd/user-generators/podman-user-generator
+test -x /usr/local/bin/a2core-app
+grep -qx 'a2apps:100000:65536' /etc/subuid
+grep -qx 'a2apps:100000:65536' /etc/subgid
+python3 - <<'PY'
+import os
+for name in ('newuidmap','newgidmap'):
+    assert os.getxattr('/usr/bin/'+name,'security.capability'), name
+PY
+a2core-app info --format json | python3 -c '
+import json, sys
+d=json.load(sys.stdin)
+h=d["host"]
+assert h["security"]["rootless"] and h["security"]["seccompEnabled"]
+assert h["cgroupVersion"]=="v2" and h["ociRuntime"]["name"]=="crun"
+assert d["store"]["graphDriverName"]=="overlay"
+assert d["store"]["graphRoot"].startswith("/var/lib/a2apps/home/")
+print("Rootless crun, seccomp, cgroup v2 and overlay storage verified.")'
+grep ' /var/lib/a2apps ext4 ' /proc/mounts
+test "$(stat -c %s /srv/.a2core-apps/store.ext4)" = 536870912
+test "$(stat -c %u /var/lib/a2apps/home)" = 1101
+df -h / /srv /var/lib/a2apps
+tmp=$(mktemp -d /run/a2check.XXXXXXXX)
+name=${tmp##*/}
+unitdir=/etc/containers/systemd/users/1101
+unit=$unitdir/$name.container
+tag=localhost/$name:1
+tag=$(echo "$tag" | tr '[:upper:]' '[:lower:]')
+cleanup() {
+    if test -e "$unit"; then
+        a2core-app unit stop "$name.service" || :
+        rm -f "$unit"
+        a2core-app unit daemon-reload
+    fi
+    if test -s "$tmp/image.id"; then a2core-app rmi "$tag"; fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+cd "$tmp"
+chmod 755 .
+mkdir -p tiny/bin tiny/lib tiny/etc tiny/tmp
+cp /usr/bin/busybox tiny/bin/
+cp /lib/ld-musl-aarch64.so.1 tiny/lib/
+cat >tiny/bin/workload <<'WORKLOAD'
+trap 'exit 0' TERM INT
+while :; do /bin/busybox sleep 1; done
+WORKLOAD
+tar -C tiny -cf tiny.tar bin lib etc tmp
+a2core-app import --arch arm64 --os linux "$tmp/tiny.tar" "$tag" >image.id
+image=$(a2core-app image inspect --format '{{.Id}}' "$tag")
+test "${#image}" -eq 64
+mkdir -p "$unitdir"
+cat >"$unit" <<UNIT
+[Unit]
+Description=Offline A2 Core container trial
+[Quadlet]
+DefaultDependencies=false
+[Container]
+Image=$image
+ContainerName=$name
+Pull=never
+Exec=/bin/busybox sh /bin/workload
+Network=none
+User=65534:65534
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+ReadOnlyTmpfs=false
+LogDriver=none
+PidsLimit=64
+PodmanArgs=--memory=128m --memory-swap=128m
+[Service]
+Delegate=yes
+MemoryMax=128M
+TasksMax=64
+CPUWeight=25
+TimeoutStartSec=240
+TimeoutStopSec=90
+UNIT
+a2core-app unit daemon-reload
+a2core-app unit start "$name.service" || {
+    a2core-app unit status "$name.service" --no-pager || :
+    journalctl -b --no-pager _UID=1101 |tail -18
+    exit 1
+}
+a2core-app unit show "$name.service" -p ActiveState -p ControlGroup -p MemoryCurrent -p TasksCurrent
+# Verify enforcement at the workload PID, beyond the generated unit settings.
+pid=$(a2core-app inspect -f '{{.State.Pid}}' "$name")
+test "$pid" -gt 1
+python3 - "$pid" "$name.service" <<'PY'
+from pathlib import Path
+import sys
+proc = Path('/proc') / sys.argv[1]
+status = dict(line.split(':',1) for line in (proc/'status').read_text().splitlines())
+for field in ('Uid','Gid'):
+    assert set(status[field].split()) == {'165533'}, field
+for field in ('CapInh','CapPrm','CapEff','CapBnd','CapAmb'):
+    assert int(status[field],16) == 0, field
+assert int(status['NoNewPrivs']) == 1 and int(status['Seccomp']) == 2
+assert (proc/'ns/net').readlink() != Path('/proc/1/ns/net').readlink()
+links = (proc/'net/dev').read_text().splitlines()[2:]
+assert [l.split(':')[0].strip() for l in links] == ['lo']
+mount = next(l.split() for l in (proc/'mounts').read_text().splitlines() if l.split()[1]=='/')
+assert mount[2]=='overlay' and 'ro' in mount[3].split(',')
+cg = Path('/sys/fs/cgroup') / (proc/'cgroup').read_text().strip().split(':',2)[2].lstrip('/')
+assert cg.parent.name == sys.argv[2]
+for key, limit in [('memory.max',128*1024*1024),('memory.swap.max',0),('pids.max',64)]:
+    assert int((cg/key).read_text()) == limit, key
+assert int((cg.parent/'cpu.weight').read_text()) == 25
+print('Verified mapped identity, zero capabilities, no-new-privileges, seccomp, loopback only, read-only overlay and cgroup limits.')
+PY
+a2core-app exec "$name" /bin/busybox id |grep 'uid=65534'
+du -sh /var/lib/a2apps/home
+test ! -S /run/user/1101/podman/podman.sock
+test ! -S /run/podman/podman.sock
+a2core-app unit stop "$name.service"
+test ! -e "/proc/$pid"
+test "$(a2core-app unit show "$name.service" -p Result --value)" = success
+systemctl is-active --quiet a2core-firewall
+systemctl is-active --quiet a2core-console
+systemctl is-active --quiet sshd
+cd /
+echo 'Container stopped. Firewall, SSH and HTTPS still active.'

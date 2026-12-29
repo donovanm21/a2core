@@ -1,0 +1,14 @@
+[Unit]
+Description=A2 Core hardware charge limiter (pause at 98 percent, resume below 80 percent)
+ConditionPathExists=/sys/firmware/devicetree/base/soc@0/i2c@13870000
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/modprobe a2core_charger
+ExecStart=/usr/sbin/modprobe a2core_i2c4
+ExecStart=/bin/sh -ec 'for i in 1 2 3 4 5; do test -e /sys/class/power_supply/a2core-charger/charge_control_end_threshold && exit 0; sleep 1; done; exit 1'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

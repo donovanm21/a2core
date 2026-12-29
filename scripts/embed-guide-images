@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Refresh the offline guide from the same PNG files used by the README."""
+from pathlib import Path
+import argparse
+import base64
+import re
+
+cli = argparse.ArgumentParser(description=__doc__)
+cli.add_argument('--check', action='store_true', help='fail if the embedded images are stale')
+args = cli.parse_args()
+guide = Path(__file__).resolve().parents[1] / 'docs/index.html'
+original = html = guide.read_text()
+for name in ('dashboard', 'console'):
+    png = (guide.parent / 'images' / (name + '.png')).read_bytes()
+    uri = 'data:image/png;base64,' + base64.b64encode(png).decode('ascii')
+    pattern = rf'(<img data-image="{name}" src=")[^"]*"'
+    html, count = re.subn(pattern, lambda m: m[1] + uri + '"', html)
+    if count != 1:
+        cli.error(f'Expected one {name} image, found {count}')
+if html != original:
+    if args.check:
+        cli.error('Stale screenshots. Run ./scripts/embed-guide-images')
+    guide.write_text(html)

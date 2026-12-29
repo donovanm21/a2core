@@ -1,0 +1,81 @@
+#!/bin/sh
+# Internal A/B storage only. Never format, shrink or repair data here.
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+fail() {
+    echo "A2CORE: trial root unavailable, restarting for boot assessment" >&2
+    sync
+    sleep 5
+    reboot -f
+    while :; do sleep 60; done
+}
+trap fail EXIT
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+case " $(cat /proc/cmdline) " in
+    *" a2.slot=a "*) slot=a; number=2; start=264192 ;;
+    *" a2.slot=b "*) slot=b; number=3; start=2361344 ;;
+    *) exit 1 ;;
+esac
+disk=mmcblk0p26
+if [ "$(cat /target)" = virt ]; then disk=vda26; fi
+for _ in $(seq 1 30); do [ -b "/dev/$disk" ] && break; sleep 1; done
+check() {
+    sys=/sys/class/block/$1
+    grep -iqx "PARTNAME=$2" "$sys/uevent"
+    [ "$(cat "$sys/size")" = "$3" ]
+    if [ "$#" = 4 ]; then [ "$(cat "$sys/start")" = "$4" ]; fi
+}
+check "$disk" USERDATA 11354112
+losetup -P /dev/loop0 "/dev/$disk"
+check loop0p1 pmOS_boot 262144 2048
+check loop0p$number "root_$slot" 2097152 "$start"
+check loop0p4 state 6893568 4458496
+root=/dev/loop0p$number
+id=$(dd if="$root" bs=1 skip=1128 count=16 2>/dev/null | hexdump -v -e '1/1 "%02x"')
+[ "$id" = "$(cat /root-id)" ]
+mount -t ext4 -o rw "$root" /newroot
+cd /newroot
+test -x usr/lib/systemd/systemd
+cmp /release etc/a2core-release
+mount -t ext4 -o rw,nosuid,nodev /dev/loop0p4 state
+[ "$(cat state/layout)" = a2core-ab-v1 ]
+# Only persist selected state. Keep service definitions and executables per-slot.
+if [ ! -e state/identity/ready ]; then
+    [ "$slot" = a ]
+    umask 077
+    mkdir -p state/identity state/data state/identity/console var/lib/private/a2core-screen
+    cp -a home state/data/
+    cp -a etc/NetworkManager/system-connections state/data/
+    cp -a var/lib/private/a2core-screen state/data/
+    cp -a etc/a2core-console/. state/identity/console/
+    cat /proc/sys/kernel/random/uuid | tr -d '-' >state/identity/machine-id
+    echo "a2core-$(cut -c1-8 /proc/sys/kernel/random/uuid)" >state/identity/hostname
+    ln -sf /usr/share/zoneinfo/UTC state/identity/localtime
+    mkdir -p state/data/srv
+    chmod 755 state state/data state/identity state/identity/console state/data/srv
+    chmod 644 state/identity/hostname state/identity/machine-id
+    sync
+    touch state/identity/ready
+    sync
+fi
+umask 022
+mkdir -p srv var/lib/private/a2core-screen
+chmod 700 var/lib/private
+for target in home srv etc/NetworkManager/system-connections var/lib/private/a2core-screen; do
+    mount -o bind "state/data/${target##*/}" "$target"
+done
+cp state/identity/hostname etc/hostname
+cp state/identity/machine-id etc/machine-id
+ln -sf /state/identity/localtime etc/localtime
+for config in bashrc nginx.conf tmux.conf; do
+    cp "etc/a2core-console/$config" "state/identity/console/$config.new"
+    mv "state/identity/console/$config.new" "state/identity/console/$config"
+done
+mount -o bind state/identity/console etc/a2core-console
+echo "A2CORE: verified slot $slot, release $(cat /release), state mounted"
+cd /
+for fs in proc sys dev; do mount --move "/$fs" "/newroot/$fs"; done
+exec /bin/busybox switch_root /newroot /sbin/init

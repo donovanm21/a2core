@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Sign an A/B release. --image also builds a fresh-install USERDATA image."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess as sp
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+CACHE = Path(os.getenv('XDG_CACHE_HOME', Path.home()/'.cache'))/'mobile-linux'
+BASE = ROOT/'artifacts/generic'
+BOOT = ROOT/'artifacts/boot-a2corelte'
+release, kernel_dir = sp.check_output(['bash', ROOT/'kernel/profile.sh'], text=True).split()
+KERNEL = ROOT/'artifacts'/release
+UP = ROOT/'updates'
+api = runpy.run_path(str(UP/'a2core-update'))
+put = runpy.run_path(str(ROOT/'scripts/provision-generic'))['put']
+img = 'root.ext4'
+
+
+def run(*args, **kw):
+    sp.run(args, check=True, **kw)
+
+
+def debug(cmd):
+    return sp.check_output(['debugfs', '-w', '-R', cmd, img], stderr=sp.DEVNULL)
+
+
+def patch(path, old, new, mode=0o755):
+    content = debug('cat '+path).decode()
+    if old not in content:
+        raise ValueError('Missing replacement in '+path)
+    Path('patch').write_text(content.replace(old, new))
+    debug('rm '+path)
+    put(img, 'patch', path, mode=mode)
+
+
+def make_root(version, target, lab, base):
+    run('cp', '--sparse=always', base/'a2core.ext4', img)
+    if debug('cat /boot/vmlinuz') != (KERNEL/'Image').read_bytes():
+        raise ValueError('Rebuild the generic root with the selected kernel first')
+    run('tune2fs', '-U', 'random', img)
+    debug('mkdir /state')
+    for name, value in [('release', version), ('target', target)]:
+        Path(name).write_text(str(value)+'\n')
+        put(img, name, '/etc/a2core-'+name, mode=0o644)
+    if not lab:
+        run(ROOT/'scripts/security-audit', '--inventory', 'packages.json')
+        put(img, 'packages.json', '/etc/a2core-packages.json', mode=0o644)
+    put(img, 'release.pub', '/etc/a2core-release.pub', mode=0o644)
+    put(img, UP/'a2core-update', '/usr/local/bin/a2core-update', mode=0o755)
+    put(img, UP/'a2core-pull', '/usr/local/bin/a2core-pull', mode=0o755)
+    marker = '        location = /api/status {'
+    patch('/etc/a2core-console/nginx.conf', marker, (UP/'routes.conf').read_text()+marker, 0o644)
+    unit = '/etc/systemd/system/'
+    for name in ('a2core-assess.service', 'a2core-assess.timer', 'a2core-pull.socket', 'a2core-pull.service'):
+        put(img, UP/name, unit+name, mode=0o644)
+    debug('mkdir '+unit+'sockets.target.wants')
+    link = unit+'sockets.target.wants/a2core-pull.socket'
+    debug('symlink '+link+' '+unit+'a2core-pull.socket')
+    if b'Type: symlink' not in debug('stat '+link):
+        raise ValueError('Missing update socket')
+    link = unit+'timers.target.wants/a2core-assess.timer'
+    debug('symlink '+link+' '+unit+'a2core-assess.timer')
+    if b'Type: symlink' not in debug('stat '+link):
+        raise ValueError('Missing assessment timer')
+    lib = '/usr/local/lib/a2core-console/'
+    for path, mode in [(lib+'first-boot', 0o755), ('/etc/ssh/sshd_config.d/00-a2core.conf', 0o644)]:
+        patch(path, '/etc/ssh/ssh_host_ed25519_key', '/state/identity/ssh_host_ed25519_key', mode)
+    patch(lib+'wifi.py', '/etc/localtime', '/state/identity/localtime')
+    if lab:
+        # Allow testing a dashboard change against the cached disposable base.
+        dashboard = '/usr/local/share/a2core-console/dashboard.html'
+        body = (ROOT/'console/dashboard.html').read_bytes()
+        if b'<body data-apps>' in debug('cat '+dashboard):
+            body = body.replace(b'<body>', b'<body data-apps>')
+        Path('dashboard').write_bytes(body)
+        debug('rm '+dashboard)
+        put(img, 'dashboard', dashboard, mode=0o644)
+        for path in [lib+'network', lib+'firewall.py', lib+'status.py', '/etc/NetworkManager/dispatcher.d/90-a2core-console']:
+            patch(path, 'wlan0', 'eth0')
+        if version == 1:
+            put(img, lab/'client.pub', '/home/operator/.ssh/authorized_keys', 1000)
+            put(img, lab/'profile', '/etc/NetworkManager/system-connections/a2core.nmconnection')
+    run('e2fsck', '-fn', img)
+
+
+def make_bundle(bundle, version, target, key, lab):
+    bundle.mkdir()
+    shutil.copyfile(lab/'virt.dtb' if lab else KERNEL/'exynos7870-a2corelte.dtb', bundle/'board.dtb')
+    shutil.copyfile(CACHE/'a2-build'/kernel_dir/'Image.virt' if lab else KERNEL/'Image', bundle/'linux.efi')
+    ram = Path('ram')
+    for name in ('bin','dev','proc','sys','newroot'):
+        (ram/name).mkdir(parents=True)
+    shutil.copy(CACHE/'a2-build/test-tools/initrd/usr/bin/busybox', ram/'bin')
+    (ram/'bin/sh').symlink_to('busybox')
+    shutil.copy(UP/'init', ram/'init')
+    for name in ('target','release'):
+        shutil.copy(name, ram)
+    uuid = sp.check_output(['blkid','-p','-s','UUID','-o','value',img], text=True).strip()
+    (ram/'root-id').write_text(uuid.replace('-','')+'\n')
+    with (bundle/'initramfs.gz').open('wb') as out:
+        run('bash','-ec','set -o pipefail; find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet | gzip -n -9',
+            cwd=ram, stdout=out)
+    with (bundle/'root.gz').open('wb') as out:
+        run('gzip','-n','-1','-c',img, stdout=out)
+    data = dict(version=version, target=target, layout=api['LAYOUT'], root=api['digest'](Path(img)),
+                files={name: api['digest'](bundle/name) for name in api['FILES']})
+    (bundle/'manifest.json').write_text(json.dumps(data, sort_keys=True)+'\n')
+    run('openssl','pkeyutl','-sign','-inkey',key,'-rawin','-in',bundle/'manifest.json',
+        '-out',bundle/'manifest.sig')
+    Path('check').mkdir()
+    api['verified'](bundle, Path('check'), Path('release.pub'), target)
+    api['root_stream'](Path('check/root.gz'), data['root'])
+
+
+def make_image(bundle, version, target, lab):
+    disk = 'a2core-userdata.img'
+    esp = 'a2core-userdata-esp.img'
+    run('truncate','-s','5544M',disk)
+    run('sgdisk','-o','-n','1:2048:+128M','-t','1:ef00','-c','1:pmOS_boot',
+        '-n','2:0:+1024M','-c','2:root_a','-n','3:0:+1024M','-c','3:root_b',
+        '-n','4:0:+3366M','-c','4:state',disk)
+    run('sgdisk','-v',disk)
+    for name in ('EFI/BOOT','loader/entries','a','seed'):
+        Path(name).mkdir(parents=True)
+    shutil.copy(BOOT/'BOOTAA64.EFI', 'EFI/BOOT')
+    for name in api['ESP_FILES']:
+        shutil.copy(bundle/name, 'a')
+    Path('loader/loader.conf').write_text('default a2core-*\ntimeout 0\neditor no\n')
+    Path(f'loader/entries/a2core-{version}.conf').write_text(api['entry']('a',version,target))
+    Path('layout').write_text(api['LAYOUT']+'\n')
+    run('truncate','-s','128M',esp)
+    run('mkfs.fat','-F','32','-h','2048',esp)
+    run('mcopy','-s','-i',esp,'EFI','loader','a','layout','::/')
+    shutil.copy('layout','seed')
+    shutil.copy('release','seed/highest')
+    if lab:
+        shutil.copytree(lab/'release-2', 'seed/release-2')
+    run('mkfs.ext4','-q','-F','-E','root_owner=0:0','-d','seed','state.ext4','3366M')
+    for name in ('layout','highest'):
+        for field in ('uid','gid'):
+            run('debugfs','-w','-R',f'set_inode_field /{name} {field} 0','state.ext4',stderr=sp.DEVNULL)
+    run('e2fsck','-fn','state.ext4')
+    for src, offset in [(esp,1),(img,129),('state.ext4',2177)]:
+        run('dd','if='+src,'of='+disk,'bs=1M','conv=sparse,notrunc','seek='+str(offset),'status=none')
+    with open('a2core-userdata.sha256','w') as f:
+        run('sha256sum',disk,esp,stdout=f)
+    if not lab:
+        run(ROOT/'scripts/pack-userdata',env=dict(os.environ,A2CORE_IMAGE_DIR=str(Path.cwd())))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('version', type=int)
+    p.add_argument('--image', action='store_true')
+    p.add_argument('--test-dir', type=Path, help='Disposable virtual hardware only')
+    p.add_argument('--test-root', type=Path, help='Alternate generic root directory for virtual hardware only')
+    args = p.parse_args()
+    if args.test_root and not args.test_dir:
+        p.error('--test-root requires --test-dir')
+    base = args.test_root.resolve() if args.test_root else BASE
+    if not 0 < args.version < 10**9:
+        p.error('Expected a positive version up to nine digits')
+    os.umask(0o077)
+    lab = args.test_dir.resolve() if args.test_dir else None
+    out = lab or ROOT/'artifacts/ab'
+    target = 'virt' if lab else 'sm-a260f'
+    out.mkdir(exist_ok=True)
+    key = (lab or Path.home()/'.local/share/mobile-linux/signing')/'release.pem'
+    name = f'release-{args.version}'
+    if (out/name).exists():
+        p.error(f'{name} exists. Use a new version.')
+    for path, sums in [(base,'a2core.ext4.sha256'),(BOOT,'SHA256SUMS'),(KERNEL,'SHA256SUMS')]:
+        run('sha256sum','-c','--quiet',sums,cwd=path)
+    if not lab:
+        run('python3', ROOT/'tests/check_generic_artifact.py')
+    key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not key.exists():
+        if not lab and (not args.image or (out/'release.pub').exists()):
+            p.error('Restore the original signing key')
+        with key.open('xb') as f:
+            run('openssl','genpkey','-algorithm','ED25519',stdout=f)
+    if key.is_symlink() or key.stat().st_mode & 0o077:
+        p.error('Use a private release key with mode 0600')
+    with tempfile.TemporaryDirectory(dir=out) as temp:
+        os.chdir(temp)
+        run('openssl','pkey','-in',key,'-pubout','-out','release.pub')
+        if (out/'release.pub').exists() and Path('release.pub').read_bytes() != (out/'release.pub').read_bytes():
+            p.error('Release key mismatch')
+        make_root(args.version,target,lab,base)
+        bundle = Path(temp)/name
+        make_bundle(bundle,args.version,target,key,lab)
+        if args.image:
+            make_image(bundle,args.version,target,lab)
+        for path in Path(temp).glob('a2core-userdata*'):
+            path.replace(out/path.name)
+        if not lab:
+            Path('packages.json').replace(out/(name+'-packages.json'))
+        Path('release.pub').replace(out/'release.pub')
+        bundle.rename(out/name)
+        print('Verified',target,out/name)
+
+
+if __name__ == '__main__':
+    main()

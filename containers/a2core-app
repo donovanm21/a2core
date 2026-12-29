@@ -1,0 +1,24 @@
+#!/bin/sh
+# Run as the dedicated app identity, including its own user bus and graph root.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ "$(id -u)" != 0 ] || [ "$#" -eq 0 ]; then
+    echo 'Usage: doas a2core-app {info|ps|run ...|unit ...|autostart on|off}' >&2
+    exit 2
+fi
+cd /
+case "$1" in
+    autostart)
+        case "${2:-}" in
+            on) systemctl start user@1101.service; exec loginctl enable-linger a2apps ;;
+            off) exec loginctl disable-linger a2apps ;;
+            *) exit 2 ;;
+        esac ;;
+    unit) shift; set -- /usr/bin/systemctl --user "$@" ;;
+    *) set -- /usr/bin/podman "$@" ;;
+esac
+systemctl start user@1101.service
+cd /var/lib/a2apps/home
+exec runuser -u a2apps -- env -i PATH="$PATH" HOME="$PWD" USER=a2apps LOGNAME=a2apps \
+    XDG_RUNTIME_DIR=/run/user/1101 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1101/bus \
+    TERM="${TERM:-xterm}" "$@"

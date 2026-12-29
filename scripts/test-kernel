@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Boot the exact packaged Image in an isolated virt machine, without any phone data.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/kernel/profile.sh"
+cd "$root/artifacts/$release"
+sha256sum -c SHA256SUMS
+[[ $(cat kernel.release) == "$release" ]]
+dtb=exynos7870-a2corelte.dtb
+[[ $(fdtget "$dtb" /soc@0/i2c@13830000/fuelgauge@3b compatible) == samsung,s2mu005-fg ]]
+[[ $(fdtget "$dtb" /soc@0/i2c@13870000 status) == disabled ]]
+fdtget "$dtb" /soc@0/mmc@13550000 pio-mode >/dev/null
+if [[ $version == 6.18.* ]]; then
+    grep -Fxq '# CONFIG_EXYNOS_CLKOUT is not set' config
+    grep -Fxq 'CONFIG_EXYNOS_PMU=y' config
+    # Check the reference, not a numeric phandle that dtc can reassign.
+    buck=/soc@0/i2c@10510000/pmic@66/regulators/buck2
+    [[ $(fdtget "$dtb" "$buck" regulator-name) == vdd_buck2 ]]
+    fdtget "$dtb" "$buck" regulator-always-on >/dev/null
+    supply=$(fdtget "$dtb" "$buck" phandle)
+    [[ -n $supply && $(fdtget "$dtb" /soc@0/gpu@11400000 mali-supply) == "$supply" ]]
+    # The pinctrl fix assumes a private leaf with only the GIC dependency.
+    wakeup=/soc@0/pinctrl@139f0000/wakeup-interrupt-controller
+    [[ $(fdtget -p "$dtb" "$wakeup" | LC_ALL=C sort) == $'compatible\ninterrupt-parent\ninterrupts' ]]
+    gic=$(fdtget "$dtb" /soc@0/interrupt-controller@104e1000 phandle)
+    [[ -n $gic && $(fdtget "$dtb" "$wakeup" interrupt-parent) == "$gic" ]]
+    [[ $(fdtget "$dtb" "$wakeup" interrupts) == '0 16 4' ]]
+fi
+busybox=${BUSYBOX_ARM64:?Set BUSYBOX_ARM64 to the absolute path of a static arm64 busybox}
+file "$busybox" | grep -q 'ARM aarch64.*statically linked'
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+ram="$work/ram"
+mkdir -p "$ram"/{bin,dev,proc,sys,mods}
+regdb=${REGDB_DIR:-/usr/lib/firmware}
+mkdir -p "$ram/lib/firmware"
+cp -L "$regdb"/regulatory.db{,.p7s} "$ram/lib/firmware/"
+cp "$busybox" "$ram/bin/busybox"
+ln -s busybox "$ram/bin/sh"
+tar -xf modules.tar -C "$work"
+ln -s usr/lib "$work/lib"
+zstd -qd -c "$work/lib/modules/$release/updates/a2core_backlight.ko.zst" > "$ram/backlight.ko"
+for name in a2core_i2c4 a2core_charger; do
+    zstd -qd -c "$work/lib/modules/$release/updates/$name.ko.zst" > "$ram/$name.ko"
+done
+# Load the same modules that will go on the phone, including their dependencies.
+for name in brcmfmac zram wireguard; do
+    modprobe --show-depends --ignore-install -d "$work" -S "$release" "$name"
+done | awk '$1=="insmod" && !seen[$2]++ {print $2}' > "$work/modules"
+while read -r module; do
+    filename=$(basename "$module" .zst)
+    zstd -qd -c "$module" > "$ram/mods/$filename"
+    echo "/mods/$filename" >> "$ram/load"
+done < "$work/modules"
+printf '%s\n' "$release" > "$ram/expected"
+cat > "$ram/init" <<'INIT'
+#!/bin/sh
+set -e
+export PATH=/bin
+busybox mount -t proc proc /proc
+busybox mount -t sysfs sysfs /sys
+busybox mount -t devtmpfs devtmpfs /dev
+echo "Booted $(busybox uname -mr)"
+test "$(busybox uname -m)" = aarch64
+test "$(busybox uname -r)" = "$(busybox cat /expected)"
+# The simplefb companion must refuse a non-Samsung machine before any MMIO.
+if busybox insmod /backlight.ko 2>/rejection; then exit 1; fi
+busybox grep -q 'No such device' /rejection
+test ! -e /sys/class/backlight/a2core
+echo "Backlight correctly rejected virt"
+busybox insmod /a2core_charger.ko
+if busybox insmod /a2core_i2c4.ko 2>/rejection; then exit 1; fi
+busybox grep -q 'No such device' /rejection
+test ! -e /sys/class/power_supply/a2core-charger
+echo "Charger board registration correctly rejected virt"
+while read -r file; do
+    busybox insmod "$file"
+done < /load
+for name in brcmfmac zram wireguard; do
+    test -d "/sys/module/$name"
+    echo "Loaded $name"
+done
+test -b /dev/zram0
+echo 16777216 > /sys/block/zram0/disksize
+busybox mkswap /dev/zram0
+busybox swapon /dev/zram0
+busybox cat /proc/swaps
+echo 'A2CORE_QEMU_PASS'
+busybox poweroff -f
+INIT
+chmod +x "$ram/init"
+(cd "$ram" && find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet | gzip -1 > "$work/init.cpio.gz")
+# QEMU supplies its own device tree. The Exynos DTB is validated separately.
+timeout 90 qemu-system-aarch64 -machine virt -cpu cortex-a53 -smp 2 -m 768 \
+    -nodefaults -display none -monitor none -serial stdio -no-reboot -nic none \
+    -kernel Image -initrd "$work/init.cpio.gz" \
+    -append 'console=ttyAMA0 rdinit=/init panic=1' | tee qemu-boot.log
+grep -q '^A2CORE_QEMU_PASS' qemu-boot.log
+if grep -Ei 'regulatory.db.*failed|failed to load regulatory.db|regulatory.db is malformed|invalid signature|kernel panic|Call trace:' qemu-boot.log; then
+    exit 1
+fi

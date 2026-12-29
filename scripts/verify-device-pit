@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Compare the saved SM-A260F PIT, Samsung firmware, Android maps and local images offline."""
+import hashlib
+from pathlib import Path
+import re
+import struct
+import tarfile
+
+
+def check(result, name):
+    if not result:
+        raise SystemExit(f"Mismatch: {name}")
+
+
+def parse(blob):
+    magic, count = struct.unpack_from("<II", blob)
+    check(magic == 0x12349876 and count == 31, "PIT header")
+    entries = struct.Struct("<9I32s32s32s")
+    end = 28 + count * entries.size
+    check(len(blob) >= end, "PIT truncated")
+    # Signed stock files can have additional bytes after the declared entries.
+    parts = {}
+    for row in entries.iter_unpack(blob[28:end]):
+        name = row[9].split(b"\0", 1)[0].decode("ascii")
+        check(row[2] not in parts, f"duplicate identifier {row[2]}")
+        parts[row[2]] = (name, row[5], row[6])
+    return blob[:end], parts
+
+
+def main():
+    base = Path.home() / ".local/share/mobile-linux"
+    rec = base / "recovery/SM-A260F/A260FXXSEAUJ2"
+    folder = rec / "device-pit"
+    boot = Path(__file__).resolve().parents[1] / "artifacts/boot-a2corelte/u-boot-a2corelte.img"
+    device = (folder / "SM-A260F-device.pit").read_bytes()
+    with tarfile.open(next((rec / "odin").glob("CSC_*.tar.md5")), "r:") as archive:
+        stock = archive.extractfile("A2CORELTE_MEA_OPEN.pit").read()
+    check(stock == (folder / "stock.pit").read_bytes(), "stock reference")
+    layout, parts = parse(device)
+    reference, _ = parse(stock)
+    check(layout == reference, "PIT header or entries differ from stock")
+    print("Device PIT SHA-256", hashlib.sha256(device).hexdigest())
+    print(f"All 31 PIT entries and header match stock ({len(layout)} bytes).")
+    for source, blob in (("Device", device), ("Stock", stock)):
+        trailer = blob[len(layout):]
+        tag = re.search(rb"A260F[A-Z0-9]{8}", trailer[:64])
+        if trailer.startswith(b"SignerVer02") and tag:
+            print(f"{source} SignerVer02 trailer build tag: {tag[0].decode()}")
+    print("Whole-file match:", device == stock)
+    if len(device) > len(stock) and not any(device[len(stock):]):
+        print(f"Device has {len(device) - len(stock)} additional zero bytes.")
+    names = dict(line.split() for line in (folder / "android-names.txt").read_text().splitlines())
+    sizes = {k: int(v) * 1024 for k, v in
+             (line.split() for line in (folder / "android-sizes-kib.txt").read_text().splitlines())}
+    check(len(names) == 26 and len(sizes) == 27, "incomplete Android partition records")
+    end = 0
+    for number in range(1, 27):
+        name, start, blocks = parts[number]
+        key = f"mmcblk0p{number}"
+        check(names[key] == name and start >= end, f"partition {number} name or overlap")
+        if number == 26 and blocks == 0:
+            # Samsung's 'remained' descriptor has no fixed count; use Android's measured size.
+            check(name == "USERDATA", "unexpected variable partition")
+            print("USERDATA has variable length in the PIT. Capacity measured in Android.")
+            blocks = sizes[key] // 512
+        check(blocks > 0 and blocks * 512 == sizes[key], f"{name} capacity")
+        end = start + blocks
+        if number in (10, 11, 18, 26):
+            print(f"{name:10} p{number}  first sector {start:8}  {sizes[key] // 1048576:4} MiB")
+    check(end * 512 <= sizes["mmcblk0"], "partition extends past eMMC")
+    print("26 Android partitions checked. Trailing sectors:", sizes["mmcblk0"] // 512 - end)
+    check(parts[10][0] == "BOOT" and parts[11][0] == "RECOVERY", "boot targets")
+    for image, number in [(boot, 10), (rec / "images/boot.img", 10), (rec / "images/recovery.img", 11)]:
+        check(0 < image.stat().st_size <= sizes[f"mmcblk0p{number}"], image.name)
+        print(f"{image.name} fits {parts[number][0]} ({image.stat().st_size} bytes)")
+    capacity = sizes["mmcblk0p26"]
+    check((base / "private/a2core-userdata.img").stat().st_size == capacity, "raw USERDATA payload")
+    with (base / "private/a2core-userdata.simg").open("rb") as f:
+        magic, version, _, _, _, block, total = struct.unpack("<I4H2I", f.read(20))
+    check(magic == 0xed26ff3a and version == 1 and block * total == capacity, "sparse USERDATA extent")
+    print(f"Raw and expanded sparse USERDATA sizes match exactly ({capacity} bytes)")
+
+
+if __name__ == "__main__":
+    main()

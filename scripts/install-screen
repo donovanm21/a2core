@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Install over the project's pinned SSH connection. Leave the boot image alone.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+host=${1:?usage: scripts/install-screen HOST}
+tar -cf - -C "$root/artifacts/screen" a2core-screen -C "$root/screen" a2core-screen.service |
+    "$root/scripts/connect" "$host" '
+    set -eu
+    stage=$(mktemp -d)
+    trap '\''rm -rf "$stage"'\'' EXIT
+    tar xf - -C "$stage"
+    doas -n install -D -m 0755 "$stage/a2core-screen" /usr/local/bin/a2core-screen
+    doas -n install -m 0644 "$stage/a2core-screen.service" /etc/systemd/system/a2core-screen.service
+    doas -n systemctl daemon-reload
+    doas -n systemctl enable a2core-screen.service
+    doas -n systemctl restart a2core-screen.service
+    sleep 2
+    systemctl is-active a2core-screen.service'

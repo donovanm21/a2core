@@ -1,0 +1,12 @@
+[Unit]
+Description=A2 Core network firewall
+Before=NetworkManager.service sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -ec 'if systemctl is-active --quiet NetworkManager.service; then exec /usr/bin/python3 -B /usr/local/lib/a2core-console/firewall.py sync; else exec /usr/bin/python3 -B /usr/local/lib/a2core-console/firewall.py closed; fi'
+ExecReload=/usr/bin/python3 -B /usr/local/lib/a2core-console/firewall.py sync
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=NetworkManager.service sshd.service

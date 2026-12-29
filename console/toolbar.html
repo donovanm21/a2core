@@ -1,0 +1,81 @@
+<style>
+:root{color-scheme:dark;--bg:#0a1322;--line:#22324a;--mint:#64e4cf}
+body{background:var(--bg);color:#f1f6ff;font:15px system-ui,sans-serif;display:flex;flex-direction:column;min-height:0;height:100dvh}
+header,nav,.brand,.actions,button{display:flex;align-items:center}
+header{order:-1;justify-content:space-between;padding:0 18px;height:60px;flex:none;border-bottom:1px solid var(--line);background:#101d30}
+.brand a{color:inherit;text-decoration:none;display:inline-flex;align-items:center;gap:6px}.brand a:hover{color:var(--mint)}
+.brand{gap:12px;font-size:19px;letter-spacing:-.5px}
+.brand svg{color:var(--mint)}
+#state{font-size:13px;letter-spacing:0;color:#ffca91}
+#state.online{color:var(--mint)}
+#state:before{content:'';display:inline-block;background:currentColor;width:7px;height:7px;margin-right:7px;vertical-align:2px;border-radius:50%}
+button{justify-content:center;background:transparent;border:1px solid transparent;border-radius:7px;font:500 14px system-ui;color:#c1cfe4;cursor:pointer;gap:8px;padding:8px 10px;min-height:38px;touch-action:manipulation}
+button:hover,button:focus-visible,button[aria-pressed=true]{background:#203550;color:white}
+svg{flex:none}
+#terminal-container{min-height:0;flex:1;width:auto;margin:14px;padding:0}
+#terminal-container .terminal{height:100%;padding:0}
+nav{display:none;order:1;padding:4px 2px max(4px,env(safe-area-inset-bottom));border-top:1px solid var(--line);justify-content:space-around;background:#101d30}
+nav button{flex:1;padding:6px 0;min-width:0}
+@media(pointer:coarse),(max-width:680px){nav{display:flex}header{padding:0 8px 0 12px;height:50px}.brand{gap:7px;font-size:16px}.actions span{display:none}#terminal-container{margin:8px 4px}button{padding:6px 8px}#state{font-size:12px}}
+</style>
+<header>
+<div class="brand">
+<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="3" width="22" height="18" rx="4"/><path d="m6 8 4 4-4 4m7 0h5"/></svg>
+<a href="/" aria-label="Back to overview"><strong>a2core</strong></a><span id="state" role="status">Connecting</span>
+</div>
+<div class="actions">
+<button id="home" aria-label="Back to overview" title="Back to overview" onclick="location.assign('/')"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 10h14M9 4l-6 6 6 6"/></svg><span>Overview</span></button>
+<button id="new" title="New tmux window" aria-label="New tmux window"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M10 3v14M3 10h14"/></svg><span>New window</span></button>
+<button id="paste" title="Paste from clipboard" aria-label="Paste from clipboard"><svg width="18" height="18" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.5" fill="none"><rect x="7" y="2" width="6" height="4" rx="1"/><path d="M7 4H4v14h12V4h-3M7 10h6m-6 4h5"/></svg><span>Paste</span></button>
+<button id="full" title="Toggle fullscreen" aria-label="Toggle fullscreen"><svg width="18" height="18" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/></svg></button>
+</div>
+</header>
+<nav aria-label="Terminal shortcuts">
+<button data-key="27">Esc</button><button data-key="9">Tab</button><button id="ctrl" aria-pressed="false">Ctrl</button><button data-key="3">^C</button>
+<button data-arrow="D">←</button><button data-arrow="A">↑</button><button data-arrow="B">↓</button><button data-arrow="C">→</button>
+</nav>
+<script>
+(()=>{
+const $=id=>document.getElementById(id);
+const state=$('state'),ctrl=$('ctrl');
+const focus=()=>window.term?.focus();
+function send(keys){window.term?.input(keys,true);focus()}
+function geometry(){
+  document.body.style.height=(window.visualViewport?.height||window.innerHeight)+'px';
+  requestAnimationFrame(()=>window.term?.fit());
+}
+window.visualViewport?.addEventListener('resize',geometry);
+window.addEventListener('resize',geometry);
+if(location.pathname==='/') $('home').remove();
+geometry();
+window.consoleSocket=socket=>{
+  socket.addEventListener('open',()=>{state.textContent='Connected';state.className='online';geometry()});
+  socket.addEventListener('close',()=>{state.textContent='Disconnected';state.className=''});
+};
+$('new').onclick=()=>send('\x02c');
+$('paste').onclick=async()=>{
+  let text;
+  try{text=await navigator.clipboard.readText()}catch{text=prompt('Paste text into the terminal')}
+  if(text)window.term?.paste(text);
+  focus();
+};
+if(!document.fullscreenEnabled)$('full').remove();
+else $('full').onclick=()=>{document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();focus()};
+document.querySelectorAll('button').forEach(b=>b.onpointerdown=e=>e.preventDefault());
+for(const b of document.querySelectorAll('[data-key]'))b.onclick=()=>send(String.fromCharCode(+b.dataset.key));
+for(const b of document.querySelectorAll('[data-arrow]'))b.onclick=()=>send((window.term?.modes.applicationCursorKeysMode?'\x1bO':'\x1b[')+b.dataset.arrow);
+ctrl.onclick=()=>{ctrl.ariaPressed=String(ctrl.ariaPressed!=='true');focus()};
+document.addEventListener('beforeinput',e=>{
+  if(ctrl.ariaPressed==='true'&&e.data?.length===1){
+    ctrl.ariaPressed='false';
+    e.stopPropagation();e.preventDefault();send(String.fromCharCode(e.data.toUpperCase().charCodeAt(0)&31));
+  }
+},true);
+document.addEventListener('keydown',e=>{
+  if(ctrl.ariaPressed==='true'&&e.key.length===1){
+    ctrl.ariaPressed='false';
+    e.stopPropagation();e.preventDefault();send(String.fromCharCode(e.key.toUpperCase().charCodeAt(0)&31));
+  }
+},true);
+})();
+</script>

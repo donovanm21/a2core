@@ -1,0 +1,343 @@
+#!/usr/bin/python3 -IB
+"""Signed A2 Core full-root updates. Only the inactive slot is writable here."""
+import argparse
+import contextlib
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import ssl
+import socket
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+MIB = 1048576
+ROOT_SIZE = 1024*MIB
+LAYOUT = 'a2core-ab-v1'
+ESP_FILES = ('linux.efi', 'board.dtb', 'initramfs.gz')
+FILES = (*ESP_FILES, 'root.gz')
+STATE = Path('/state')
+META = Path('/etc/a2core-release')
+PUB = Path('/etc/a2core-release.pub')
+BOOT = Path('/run/a2core-esp')
+BOOT_SNAPSHOT = Path('/run/a2core-boot.json')
+CMD = Path('/proc/cmdline')
+SLOTS = {'a': 2, 'b': 3}
+PARTS = [('pmOS_boot', 2048, 262144), ('root_a', 264192, 2097152),
+         ('root_b', 2361344, 2097152), ('state', 4458496, 6893568)]
+PATTERN = re.compile(r'a2core-([1-9][0-9]{0,8})(?:\+([0-2])(?:-([0-2]))?)?\.conf')
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def read(path):
+    return Path(path).read_text().strip()
+
+
+def signed_manifest(dest, pub, target):
+    sp.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', pub, '-rawin',
+            '-in', dest/'manifest.json', '-sigfile', dest/'manifest.sig'], check=True)
+    data = json.loads((dest/'manifest.json').read_bytes())
+    require(data['layout'] == LAYOUT and data['target'] == target, 'Incompatible release')
+    require(type(data['version']) is int and 0 < data['version'] < 10**9, 'Bad version')
+    require(set(data['files']) == set(FILES), 'Unexpected file list')
+    return data
+
+
+def verified(source, dest, pub, target):
+    # Snapshot only allowlisted regular files in a private directory. Never
+    # unpack an archive or use a manifest-supplied name as a destination.
+    def copy(name, maximum):
+        with os.fdopen(os.open(source/name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as f:
+            info = os.fstat(f.fileno())
+            require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= maximum, 'Invalid '+name)
+            with (dest/name).open('xb') as out:
+                left = info.st_size
+                while left:
+                    chunk = f.read(min(MIB, left))
+                    require(chunk, 'Short '+name)
+                    out.write(chunk)
+                    left -= len(chunk)
+                require(not f.read(1), 'Changed '+name)
+
+    copy('manifest.json', 8192)
+    copy('manifest.sig', 128)
+    data = signed_manifest(dest, pub, target)
+    for name in FILES:
+        copy(name, ROOT_SIZE if name == 'root.gz' else 48*MIB)
+        require(digest(dest/name) == data['files'][name], 'Checksum failed for '+name)
+    require(sum((dest/n).stat().st_size for n in ESP_FILES) <= 54*MIB, 'Boot files too large')
+    return data
+
+
+def root_stream(source, expected, output=None):
+    total = 0
+    h = hashlib.sha256()
+    with gzip.open(source, 'rb') as image:
+        while chunk := image.read(MIB):
+            total += len(chunk)
+            require(total <= ROOT_SIZE, 'Oversize root')
+            h.update(chunk)
+            if output:
+                require(output.write(chunk) == len(chunk), 'Short write')
+    require(total == ROOT_SIZE and h.hexdigest() == expected, 'Invalid expanded root')
+
+
+def entry(slot, version, target):
+    args = 'console=ttyAMA0 net.ifnames=0 systemd.mask=systemd-hwdb-update.service ' if target == 'virt' else ''
+    return (f'title A2 Core {version} ({slot})\nsort-key a2core\nversion {version}\n'
+            f'linux /{slot}/linux.efi\ndevicetree /{slot}/board.dtb\ninitrd /{slot}/initramfs.gz\n'
+            f'options {args}a2.slot={slot} rw rootwait panic=15 initcall_blacklist=efifb_driver_init\n')
+
+
+def device(n):
+    return Path('/dev/loop0p'+str(n))
+
+
+def layout(target):
+    require(target in ('virt', 'sm-a260f'), 'Invalid target')
+    if target != 'virt':
+        require(b'samsung,a2corelte' in Path('/proc/device-tree/compatible').read_bytes().split(b'\0'),
+                'Incorrect board')
+    disk = 'vda26' if target == 'virt' else 'mmcblk0p26'
+    sysblock = Path('/sys/class/block')
+    require(read(sysblock/'loop0/loop/backing_file') == '/dev/'+disk and
+            read(sysblock/disk/'size') == '11354112' and
+            'partname=userdata' in read(sysblock/disk/'uevent').lower().splitlines(),
+            'Expected nested USERDATA')
+    for n, (label, start, size) in enumerate(PARTS, 1):
+        info = sysblock/device(n).name
+        require(device(n).is_block_device() and read(info/'start') == str(start)
+                and read(info/'size') == str(size)
+                and 'PARTNAME='+label in read(info/'uevent').splitlines(), 'Unexpected partition '+str(n))
+    slots = [v[8:] for v in read(CMD).split() if v.startswith('a2.slot=')]
+    require(len(slots) == 1 and slots[0] in SLOTS, 'No unique running slot')
+    slot = slots[0]
+    for mount, n in (('/', SLOTS[slot]), (STATE, 4)):
+        require(os.stat(mount).st_dev == device(n).stat().st_rdev, 'Mount mismatch')
+    require(read(STATE/'layout') == LAYOUT, 'State layout mismatch')
+    return slot
+
+
+@contextlib.contextmanager
+def esp():
+    BOOT.mkdir(mode=0o700, exist_ok=True)
+    require(not BOOT.is_symlink() and not BOOT.is_mount(), 'ESP mountpoint busy')
+    sp.run(['mount', '-t', 'vfat', '-o', 'nosuid,nodev,noexec,umask=077', device(1), BOOT], check=True)
+    try:
+        require(BOOT.stat().st_dev == device(1).stat().st_rdev and read(BOOT/'layout') == LAYOUT,
+                'Wrong ESP')
+        yield BOOT/'loader/entries'
+    finally:
+        sp.run(['umount', BOOT], check=True)
+
+
+def entries(folder, target):
+    result = {}
+    for path in folder.glob('*.conf'):
+        m = PATTERN.fullmatch(path.name)
+        require(m, 'Unrecognized boot entry')
+        version = int(m[1])
+        matches = [s for s in SLOTS if path.read_text() == entry(s, version, target)]
+        require(len(matches) == 1 and matches[0] not in result, 'Ambiguous boot entry')
+        result[matches[0]] = (version, path, None if m[2] is None else int(m[2]))
+    return result
+
+
+def atomic(path, text):
+    tmp = path.with_name(path.name+'.new')
+    with tmp.open('w') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    os.sync()
+
+
+def unused(part):
+    dev = part.stat().st_rdev
+    ident = f'{os.major(dev)}:{os.minor(dev)}'
+    require(not any(line.split()[2] == ident for line in read('/proc/self/mountinfo').splitlines()),
+            'Inactive root is mounted')
+    require(not any((Path('/sys/class/block')/part.name/'holders').iterdir()), 'Inactive root in use')
+
+
+def stage(folder, slot, other, data, bundle, target):
+    version = data['version']
+    dest = device(SLOTS[slot])
+    unused(dest)
+    # An old fallback must not remain selectable while it is being rewritten.
+    if other:
+        other[1].unlink()
+        os.sync()
+    fd = os.open(dest, os.O_WRONLY | os.O_EXCL)
+    with os.fdopen(fd, 'wb') as out:
+        root_stream(bundle/'root.gz', data['root'], out)
+        out.flush()
+        os.fsync(out.fileno())
+    require(digest(dest) == data['root'], 'Root readback failed')
+    boot = folder.parent.parent/slot
+    boot.mkdir(exist_ok=True)
+    for name in ESP_FILES:
+        shutil.copyfile(bundle/name, boot/name)
+        require(digest(boot/name) == data['files'][name], 'ESP readback failed')
+    os.sync()
+    atomic(STATE/'highest', str(version)+'\n')
+    atomic(folder/f'a2core-{version}+2.conf', entry(slot, version, target))
+    print(f'Staged release {version} in {slot}. Reboot to begin a two-attempt trial.')
+
+
+def healthy(target):
+    def active(unit):
+        return sp.run(['systemctl','is-active','--quiet',unit],timeout=10).returncode == 0
+
+    if not all(active(x) for x in ('a2core-identity','a2core-battery','a2core-firewall','NetworkManager')):
+        return False
+    if target != 'virt':
+        if not all(active(x) for x in ('a2core-screen','a2core-charger','a2core-wifi')):
+            return False
+        if read('/run/a2core-battery/status').split()[0] in ('heat','empty','sensor'):
+            return False
+        charger = '/sys/class/power_supply/a2core-charger/'
+        if (read(charger + 'charge_control_start_threshold') != '80' or
+                read(charger + 'charge_control_end_threshold') != '98'):
+            return False
+    report = sp.run(["/usr/local/bin/a2core-security"], stdout=sp.PIPE, text=True, timeout=60)
+    print(report.stdout, flush=True)
+    if report.returncode or not report.stdout.startswith(("Network mode: lan\n", "Network mode: setup\n")):
+        return False
+    if report.stdout.startswith("Network mode: lan\n"):
+        return all(active(unit) for unit in ("a2core-console", "sshd", "a2core-terminal"))
+    if active('sshd') or active('a2core-console'):
+        return False
+    ctx = ssl.create_default_context(cafile='/run/a2core-wifi/setup.crt')
+    with socket.create_connection(('10.42.0.1',443),timeout=5) as sock:
+        with ctx.wrap_socket(sock,server_hostname='10.42.0.1'):
+            return True
+
+
+def publish_boot(folder, target, slot, version):
+    # Reuse the transaction's validated mount. The console never opens the ESP.
+    try:
+        state = {s: dict(version=v, left=n) for s, (v, _, n) in entries(folder, target).items()}
+        info = dict(running=slot, version=version, highest=int(read(STATE/'highest')), entries=state)
+        path = BOOT_SNAPSHOT
+        tmp = path.with_suffix('.new')
+        tmp.write_text(json.dumps(info))
+        tmp.chmod(0o644)
+        tmp.replace(path)
+    except (OSError, ValueError) as exc:
+        print('Boot snapshot unavailable', exc, file=sys.stderr)
+
+
+def check_power(target):
+    if target != 'virt':
+        require(int(read('/sys/class/power_supply/s2mu005-fg/capacity')) >= 30 and
+                read('/sys/class/power_supply/a2core-charger/online') == '1' and
+                read('/run/a2core-battery/status').split()[0] == 'normal',
+                'Connect power and check battery status before updating')
+
+
+def act(args):
+    target = read('/etc/a2core-target')
+    running = int(read(META))
+    slot = layout(target)
+    other_slot = 'b' if slot == 'a' else 'a'
+    with esp() as folder:
+        items = entries(folder, target)
+        require(slot in items and items[slot][0] == running, 'Running release differs from boot entry')
+        version, current, tries = items[slot]
+        other = items.get(other_slot)
+        high = int(read(STATE/'highest'))
+        publish_boot(folder, target, slot, running)
+        if args.action == 'status':
+            print(f'Running {slot} release {version}, highest staged {high}')
+            for key, (v, _, left) in items.items():
+                print(f'{key}: {v}, '+('accepted' if left is None else f'{left} trial attempts left'))
+            return
+        if args.action == 'rollback':
+            if tries is None and other and other[2] is not None:
+                other[1].unlink()
+                os.sync()
+                publish_boot(folder, target, slot, running)
+                print('Cancelled inactive trial. Current release stays selected.')
+                return
+            require(other and other[2] is None, 'No accepted fallback')
+            os.replace(current, current.with_suffix('.disabled'))
+            os.sync()
+            publish_boot(folder, target, slot, running)
+            print(f'Rollback selected. Reboot to use {other_slot} release {other[0]}.')
+            return
+        if args.action == 'assess':
+            if tries is None:
+                return
+        else:
+            require(tries is None and (not other or other[2] in (None,0)), 'Trial already pending')
+            with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+                bundle = Path(tmp)
+                data = verified(Path(args.bundle), bundle, PUB, target)
+                require(data['version'] > max(running, high, *(i[0] for i in items.values())), 'Stale version')
+                root_stream(bundle/'root.gz', data['root'])
+                if args.action == 'install':
+                    check_power(target)
+                    stage(folder, other_slot, other, data, bundle, target)
+                    publish_boot(folder, target, slot, running)
+                else:
+                    print('Compatible signed release verified. No slot changed.')
+                return
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        try:
+            ok = healthy(target)
+        except (OSError, ValueError, IndexError, sp.SubprocessError) as error:
+            print("Health check unavailable", error, flush=True)
+            ok = False
+        if ok:
+            with esp() as folder:
+                require(entries(folder, target)[slot] == (version, current, tries), 'Trial changed')
+                os.replace(current, folder/f'a2core-{version}.conf')
+                os.sync()
+                publish_boot(folder, target, slot, running)
+            print('Accepted healthy release', version)
+            return
+        time.sleep(10)
+    print('Unhealthy trial. Restarting for boot counting.', flush=True)
+    sp.run(['systemctl','--no-block','reboot'], check=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    cmd = p.add_subparsers(dest='action', required=True)
+    for name in ('status','assess','rollback'):
+        cmd.add_parser(name)
+    for name in ('verify','install'):
+        cmd.add_parser(name).add_argument('bundle')
+    args = p.parse_args()
+    require(os.geteuid() == 0, 'Use doas')
+    os.umask(0o077)
+    os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
+    with open('/run/a2core-update.lock','a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        act(args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError) as e:
+        sys.exit(f'Update refused: {e}')

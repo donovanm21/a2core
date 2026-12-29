@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -eu
+private="$HOME/.local/share/mobile-linux/private"
+host=${1:?usage: scripts/connect HOST [COMMAND ...]}
+shift
+exec ssh -F /dev/null -i "$private/client" -o IdentitiesOnly=yes -o BatchMode=yes \
+    -o ConnectTimeout=6 -o HostKeyAlias=a2core -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$private/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+    -p "${A2CORE_PORT:-22}" "a2admin@$host" "$@"

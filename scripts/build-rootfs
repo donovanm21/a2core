@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Build in a disposable VM. Never mount, partition or write a physical device.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/kernel/profile.sh"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
+tools="$cache/a2-build/test-tools"
+fs="${A2CORE_PACKAGE_CACHE:-$cache/fs}"
+kernel="$root/artifacts/$release"
+private="$HOME/.local/share/mobile-linux/private"
+case ${1:-} in
+    --generic) private="$root/artifacts/generic"; mkdir -p "$private" ;;
+    "") test -s "$private/wifi-overlay.tar" ;;
+    *) echo "usage: build-rootfs [--generic]" >&2; exit 2 ;;
+esac
+cd "$private"
+test -s "$cache/a2-build/$kernel_dir/Image.virt"
+(cd "$kernel" && sha256sum -c SHA256SUMS)
+work=$(mktemp -d "$private/build.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+ram="$work/ram"
+mkdir -p "$ram"/{proc,sys,dev,mnt,tmp,bin,etc/apk/keys,setup,pkgs}
+cp "$tools/initrd/usr/bin/busybox" "$ram/bin/"
+ln -s busybox "$ram/bin/sh"
+cp "$fs/aarch64/sbin/apk.static" "$ram/bin/"
+cp "$cache/pmbootstrap/pmb/data/keys/"*.pub "$ram/etc/apk/keys/"
+cp "$fs/pkgs/"*.apk "$ram/pkgs/"
+cp -a "$fs/mirror" "$ram/"
+cp "$root/rootfs/init" "$ram/init"
+date +%s > "$ram/setup/epoch"
+cp "$root/rootfs/"{packages,repositories,sshd.conf,deviceinfo} "$kernel/"{Image,modules.tar,*.dtb} \
+   "$ram/setup/"
+if [[ -x "$root/artifacts/screen/a2core-screen" ]]; then
+    cp "$root/artifacts/screen/a2core-screen" "$root/screen/a2core-screen.service" "$ram/setup/"
+fi
+if [[ ${1:-} == --generic ]]; then
+    if [[ ${A2CORE_CONTAINERS:-0} == 1 ]]; then
+        grep -Fxq CONFIG_EXT4_FS_SECURITY=y "$kernel/config"
+        "$cache/a2-build/$kernel_dir/linux-$version/scripts/extract-ikconfig" "$cache/a2-build/$kernel_dir/Image.virt" >"$work/virt.config"
+        grep -Fxq CONFIG_EXT4_FS_SECURITY=y "$work/virt.config" || {
+            echo 'Rebuild the VM kernel using scripts/prepare-rootfs before installing Podman.' >&2
+            exit 1
+        }
+    fi
+    test -x "$ram/setup/a2core-screen"
+    sed -i 's/^AllowUsers .*/AllowUsers operator/' "$ram/setup/sshd.conf"
+    (cd "$root" && bash generic/stage "$ram" "$fs")
+else
+    for key in client ssh_host_ed25519_key; do
+        if [[ ! -f $key ]]; then
+            ssh-keygen -q -t ed25519 -N '' -C "a2core-$key" -f "$key"
+        fi
+        ssh-keygen -y -f "$key" > "$key.pub"
+    done
+    printf 'a2core %s\n' "$(cat ssh_host_ed25519_key.pub)" > known_hosts
+    cp client.pub ssh_host_ed25519_key{,.pub} wifi-overlay.tar "$ram/setup/"
+fi
+(cd "$ram" && find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet > "$work/build.cpio")
+img="$work/a2core.ext4"
+truncate -s 1G "$img"
+mkfs.ext4 -q -F -L pmOS_root -m 1 "$img"
+timeout 480 "$tools/usr/bin/qemu-system-aarch64" -nodefaults -no-reboot -machine virt \
+    -cpu cortex-a53 -smp 2 -m 1024 -display none -monitor none -serial stdio -nic none \
+    -kernel "$cache/a2-build/$kernel_dir/Image.virt" -initrd "$work/build.cpio" \
+    -drive "if=none,id=disk,file=$img,format=raw" -device virtio-blk-device,drive=disk \
+    -device virtio-rng-device -append 'console=ttyAMA0 rdinit=/init panic=1 quiet' \
+    > "$private/build.log" 2>&1
+grep -q '^A2CORE_BUILD_OK' build.log || { tail -24 build.log; exit 1; }
+e2fsck -fn "$img"
+mv "$img" "$private/a2core.ext4"
+sha256sum a2core.ext4 > a2core.ext4.sha256

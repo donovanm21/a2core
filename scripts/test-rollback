@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Exercise systemd-boot's on-disk attempt counter on a disposable nested
+# USERDATA. Both slots have a tiny test ext4 root and a shared QEMU kernel.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/kernel/profile.sh"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
+base="$cache/a2-build"
+out="$root/artifacts/generic"
+esp_image=a2core-userdata-esp.img
+(cd "$out"; grep "  $esp_image$" a2core-userdata.sha256 | sha256sum -c -)
+work=$(mktemp -d "$out/rollback.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+truncate -s 8G emmc
+sgdisk -o -n 10:2048:+32M -c 10:BOOT -n 26:4194304:+5544M -c 26:USERDATA emmc >/dev/null
+truncate -s 5544M userdata
+sgdisk -o -n 1:2048:+128M -t 1:ef00 -c 1:pmOS_boot \
+    -n 2:0:+1024M -c 2:root_a -n 3:0:+1024M -c 3:root_b -n 4:0:+3366M -c 4:state userdata >/dev/null
+dd if=userdata of=emmc bs=1M seek=2048 count=1 conv=notrunc status=none
+dd if=userdata of=emmc bs=1M seek=7591 skip=5543 count=1 conv=notrunc status=none
+dd if="$out/$esp_image" of=emmc bs=1M seek=2049 conv=notrunc status=none
+esp="emmc@@$((2049*1048576))"
+qemu=("$base/test-tools/usr/bin/qemu-system-aarch64" -cpu cortex-a53 -smp 2 -m 896
+      -nodefaults -display none -monitor none -serial stdio -nic none -no-reboot
+      -device virtio-rng-device -bios "$cache/a2-boot/virt-internal/u-boot.bin")
+"${qemu[@]}" -machine "virt,dumpdtb=$work/virt.dtb"
+mkdir -p ram/{bin,proc,sys,dev,root} marker
+cp "$base/test-tools/initrd/usr/bin/busybox" ram/bin/
+ln -s busybox ram/bin/sh
+cat >ram/init <<'GUEST'
+#!/bin/sh
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+for i in $(seq 1 10); do test -b /dev/vda26 && break; sleep 1; done
+losetup -P /dev/loop0 /dev/vda26
+case " $(cat /proc/cmdline) " in
+    *" slot=a "*) root=/dev/loop0p2 ;;
+    *" slot=b "*) root=/dev/loop0p3 ;;
+    *) exit 1 ;;
+esac
+mount -t ext4 -o ro "$root" /root
+echo "A2TEST: mounted $(cat /root/slot)"
+# The host controls whether a boot is confirmed after the VM exits.
+poweroff -f
+GUEST
+chmod 755 ram/init
+(cd ram; find . -print0 | cpio --null -o -H newc --quiet | gzip -n -1) >init.gz
+mcopy -o -i "$esp" virt.dtb ::/virt.dtb
+mcopy -o -i "$esp" "$base/$kernel_dir/Image.virt" ::/linux.efi
+mcopy -o -i "$esp" init.gz ::/init.gz
+mdel -i "$esp" ::/loader/entries/a2core.conf
+printf 'default a2core-*\ntimeout 0\neditor no\n' >loader.conf
+mcopy -o -i "$esp" loader.conf ::/loader/loader.conf
+for slot in a b; do
+    version=1 entry=a2core-1.conf start=2177
+    if [[ $slot == b ]]; then version=2 entry=a2core-2+2.conf start=3201; fi
+    printf '%s\n' "$slot" > marker/slot
+    mkfs.ext4 -q -F -d marker "$slot.ext4" 32M
+    dd if="$slot.ext4" of=emmc bs=1M seek="$start" conv=notrunc,sparse status=none
+    cat > "$entry" <<CONF
+title A2 Core test $slot
+sort-key a2core
+version $version
+linux /linux.efi
+devicetree /virt.dtb
+initrd /init.gz
+options console=ttyAMA0 rdinit=/init quiet panic=1 slot=$slot
+CONF
+    mcopy -i "$esp" "$entry" ::/loader/entries/
+done
+boot() {
+    local expected=$1 entry=$2 log=boot.log
+    timeout 70 "${qemu[@]}" -machine virt -drive if=none,id=disk,file=emmc,format=raw \
+        -device virtio-blk-device,drive=disk >"$log" 2>&1 || { tail -18 "$log"; exit 1; }
+    mdir -b -i "$esp" ::/loader/entries | grep -Fx "::/loader/entries/$entry"
+    grep -F "A2TEST: mounted $expected" "$log" || { tail -20 "$log"; exit 1; }
+}
+boot b a2core-2+1-1.conf
+boot b a2core-2+0-2.conf
+boot a a2core-2+0-2.conf
+echo 'Two unconfirmed trial boots fell back to the previous root.'
+# Model a fresh trial, then emulate the health service's rename on the host.
+# This does not test Linux access to EFI variables or an on-phone watchdog.
+mren -i "$esp" ::/loader/entries/a2core-2+0-2.conf ::/loader/entries/a2core-2+2.conf
+boot b a2core-2+1-1.conf
+mren -i "$esp" ::/loader/entries/a2core-2+1-1.conf ::/loader/entries/a2core-2.conf
+boot b a2core-2.conf
+echo 'A confirmed trial remained selected without a counter.'

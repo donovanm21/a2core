@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Produce a transport copy and prove that expanding it reproduces the raw image.
+set -euo pipefail
+umask 077
+private="${A2CORE_IMAGE_DIR:-$HOME/.local/share/mobile-linux/private}"
+cd "$private"
+sha256sum -c a2core-userdata.sha256
+work=$(mktemp -d "$private/sparse.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+raw=a2core-userdata.img
+sparse=a2core-userdata.simg
+test "$(stat -c %s "$raw")" = "$((5544*1048576))"
+img2simg "$raw" "$work/$sparse" 4096
+simg2img "$work/$sparse" "$work/expanded.img"
+cmp "$raw" "$work/expanded.img"
+(cd "$work" && sha256sum "$sparse" > "$sparse.sha256")
+mv "$work/$sparse" "$work/$sparse.sha256" "$private/"
+echo "Android sparse round trip passed ($(stat -c %s "$sparse") bytes packed)"

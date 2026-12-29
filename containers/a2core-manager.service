@@ -1,0 +1,14 @@
+[Unit]
+Description=A2 Core rootless catalogue manager
+Requires=user@1101.service
+After=user@1101.service
+
+[Service]
+User=a2apps
+Group=a2apps
+WorkingDirectory=/var/lib/a2apps/home
+Environment=HOME=/var/lib/a2apps/home XDG_RUNTIME_DIR=/run/user/1101 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1101/bus
+ExecStart=/usr/bin/python3 -I /usr/local/lib/a2core-apps/manager.py
+UMask=0077
+MemoryMax=128M
+TasksMax=96

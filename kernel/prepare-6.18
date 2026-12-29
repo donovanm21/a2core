@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$1"
+p=$2/patches
+# Exynos7870 USB PHY support is upstream. Adapt the fuel gauge patch's
+# Makefile context to the new adjacent Kconfig symbol, without patch fuzz.
+# shellcheck disable=SC2016
+sed '/^ obj-$(CONFIG_BATTERY_IPAQ_MICRO)/s/BATTERY_IPAQ_MICRO) += ipaq_micro_battery/BATTERY_INTEL_DC_TI) += intel_dc_ti_battery/' \
+    "$p"/0019-*.patch | patch -p1 --batch --forward --fuzz=0
+for id in 0023 0024; do
+    patch -p1 --batch --forward --fuzz=0 < "$p"/"$id"-*.patch
+done
+# Pinned trees retain the fuel gauge, SDIO PIO and Samsung model properties.
+cp "$2"/devicetrees/{exynos7870-a2corelte.dts,exynos7870.dtsi,exynos7870-pinctrl.dtsi} arch/arm64/boot/dts/exynos/
+
+# 6.18 accepts a generic firmware node in struct power_supply_config.
+sed -i 's/psy_cfg\.of_node = fg->dev->of_node;/psy_cfg.fwnode = dev_fwnode(fg->dev);/' \
+    drivers/power/supply/s2mu005_fg.c
+
+patch -d arch/arm64/boot/dts/exynos -p1 --batch --forward --fuzz=0 < "$here/a2core-gpu.patch"
+patch -p1 --batch --forward --fuzz=0 < "$here/a2core-6.18.patch"

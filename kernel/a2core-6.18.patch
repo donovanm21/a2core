@@ -1,0 +1,89 @@
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -8,6 +8,8 @@
+ #include <linux/module.h>
+ #include <linux/inetdevice.h>
+ #include <linux/property.h>
++#include <linux/of.h>
++#include <brcm_hw_ids.h>
+ #include <net/cfg80211.h>
+ #include <net/rtnetlink.h>
+ #include <net/addrconf.h>
+@@ -93,8 +95,22 @@
+ 	return ifp;
+ }
+ 
++/*
++ * BCM43430/2 FWID 01-545bd30a accepts arpoe but rejects arp_hostip
++ * reads on the A2 Core. Leave IPv4 ARP with the host. Do not change
++ * IPv6 neighbour discovery or assume the next firmware has this bug.
++ */
++static bool brcmf_host_arp_only(struct brcmf_pub *drvr)
++{
++	return drvr->bus_if->chip == BRCM_CC_43430_CHIP_ID &&
++	       drvr->bus_if->chiprev == 2 &&
++	       !strcmp(drvr->fwver, "01-545bd30a") &&
++	       of_machine_is_compatible("samsung,a2corelte");
++}
++
+ void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
+ {
++	bool arp_enable = enable && !brcmf_host_arp_only(ifp->drvr);
+ 	s32 err;
+ 	u32 mode;
+ 
+@@ -103,7 +119,7 @@
+ 		return;
+ 	}
+ 
+-	if (enable)
++	if (arp_enable)
+ 		mode = BRCMF_ARP_OL_AGENT | BRCMF_ARP_OL_PEER_AUTO_REPLY;
+ 	else
+ 		mode = 0;
+@@ -115,13 +131,13 @@
+ 		brcmf_dbg(TRACE, "failed to set ARP offload mode to 0x%x, err = %d\n",
+ 			  mode, err);
+ 	} else {
+-		err = brcmf_fil_iovar_int_set(ifp, "arpoe", enable);
++		err = brcmf_fil_iovar_int_set(ifp, "arpoe", arp_enable);
+ 		if (err) {
+ 			brcmf_dbg(TRACE, "failed to configure (%d) ARP offload err = %d\n",
+-				  enable, err);
++				  arp_enable, err);
+ 		} else {
+ 			brcmf_dbg(TRACE, "successfully configured (%d) ARP offload to 0x%x\n",
+-				  enable, mode);
++				  arp_enable, mode);
+ 		}
+ 	}
+ 
+@@ -1016,6 +1032,9 @@
+ 		if (idx == BRCMF_MAX_IFS - 1)
+ 			return NOTIFY_DONE;
+ 	}
++
++	if (brcmf_host_arp_only(drvr))
++		return NOTIFY_OK;
+ 
+ 	/* check if arp offload is supported */
+ 	ret = brcmf_fil_iovar_int_get(ifp, "arpoe", &val);
+--- a/drivers/pinctrl/samsung/pinctrl-exynos.c
++++ b/drivers/pinctrl/samsung/pinctrl-exynos.c
+@@ -865,6 +865,16 @@
+ 		muxed_data->banks[idx++] = bank;
+ 	}
+ 
++	/*
++	 * This leaf is consumed here, never probed as a device. Its only
++	 * supplier is the early GIC. Once the chained IRQ is installed,
++	 * finish the firmware dependency before fw_devlink reparents it
++	 * to soc@0 and attempts a late sync-state link to bound pinctrl.
++	 */
++	if (of_machine_is_compatible("samsung,a2corelte") &&
++	    of_device_is_compatible(wkup_np, "samsung,exynos7870-wakeup-eint"))
++		fwnode_links_purge(of_fwnode_handle(wkup_np));
++
+ 	return 0;
+ }
+ 

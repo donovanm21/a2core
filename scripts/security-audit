@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Compare installed origin versions with Alpine's published security fixes."""
+import argparse
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+APK = Path(os.getenv('XDG_CACHE_HOME', Path.home()/'.cache'))/'mobile-linux/fs/x86_64/sbin/apk.static'
+BRANCH = 'v3.25'
+
+
+def packages(db):
+    result = {}
+    for block in db.strip().split('\n\n'):
+        fields = {line[0]: line[2:] for line in block.splitlines() if line[:2] in ('P:', 'V:', 'o:')}
+        name, version = fields['P'], fields['V']
+        if name in result or not re.fullmatch(r'[0-9][0-9a-zA-Z._+~-]*', version):
+            raise ValueError('Invalid installed package data')
+        result[name] = (fields.get('o', name), version)
+    return result
+
+
+@lru_cache(None)
+def older(installed, fixed):
+    if not re.fullmatch(r'[0-9][0-9a-zA-Z._+~-]*', fixed):
+        raise ValueError('Invalid fix version')
+    comparison = sp.check_output([APK, 'version', '-t', installed, fixed], text=True).strip()
+    if comparison not in ('<', '=', '>'):
+        raise ValueError('Unknown version comparison')
+    return comparison == '<'
+
+
+def findings(installed, repo, data):
+    if data['distroversion'] != BRANCH or data['reponame'] != repo or not data['packages']:
+        raise ValueError('Wrong or empty advisory feed')
+    origins = set(installed.values())
+    for entry in data['packages']:
+        pkg = entry['pkg']
+        for origin, version in sorted(origins):
+            if pkg['name'] == origin:
+                for fixed, issues in pkg['secfixes'].items():
+                    if issues and older(version, fixed):
+                        yield origin, version, fixed, issues
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--phone', help='SSH alias, defaults to the generic image')
+    parser.add_argument('--inventory', type=Path)
+    args = parser.parse_args()
+    if args.phone:
+        if not re.fullmatch('[A-Za-z0-9_][A-Za-z0-9_.@-]*', args.phone):
+            parser.error('Invalid alias')
+        ssh = ['ssh','-T','-oBatchMode=yes','-oStrictHostKeyChecking=yes','-oConnectTimeout=10',args.phone]
+        if sp.check_output([*ssh,'doas -n cat /etc/apk/repositories']) != (ROOT/'rootfs/repositories').read_bytes():
+            parser.error('Unexpected repositories')
+        db = sp.check_output([*ssh,'cat /lib/apk/db/installed'], text=True)
+    else:
+        db = sp.check_output(['debugfs','-R','cat /lib/apk/db/installed',
+                              ROOT/'artifacts/generic/a2core.ext4'], text=True)
+    installed = packages(db)
+    if args.inventory:
+        args.inventory.write_text(json.dumps(installed, sort_keys=True, indent=2)+'\n')
+    count = 0
+    for repo in ('main','community'):
+        url = f'https://secdb.alpinelinux.org/{BRANCH}/{repo}.json'
+        feed = sp.check_output(['curl','--proto','=https','--max-time','35','--retry','2','-fsS',url])
+        for origin, version, fixed, issues in findings(installed, repo, json.loads(feed)):
+            print(repo,origin,version,'review fix',fixed,*issues)
+            count += 1
+    print(len(installed), 'packages checked against Alpine', BRANCH, 'main and community.', count,
+          'potential missing fix groups. Custom kernels, firmware and downstream patches need separate review.')
+    return int(count > 0)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

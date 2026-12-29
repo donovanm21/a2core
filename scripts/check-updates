@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Read-only on the phone. Run the builder's authenticated apk client against
+# a disposable copy of package metadata. Do not import trust keys from a target.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+if [[ $# != 1 || ! $1 =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.@-]*$ ]]; then
+    echo "Usage: scripts/check-updates SSH_HOST_OR_ALIAS" >&2
+    exit 2
+fi
+cd "$(dirname "$0")/.."
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
+client="$cache/fs/x86_64/sbin/apk.static"
+keys="$cache/pmbootstrap/pmb/data/keys"
+[[ -x $client && -d $keys ]] || { echo "Prepare the rootfs build tools first." >&2; exit 1; }
+phone=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "$1")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work"/{lib/apk/db,etc/apk/keys,var/cache/apk}
+"${phone[@]}" 'uname -r; cat /etc/apk/arch; doas -n cat /etc/apk/repositories' > "$work/target"
+printf 'Running kernel (outside apk): %s\n' "$(head -1 "$work/target")"
+[[ $(sed -n 2p "$work/target") == aarch64 ]] || { echo "Unexpected architecture" >&2; exit 1; }
+tail -n +3 "$work/target" | cmp -s rootfs/repositories - || {
+    echo "Repository list differs from this build. Review the sources before comparing." >&2
+    exit 1
+}
+cp rootfs/repositories "$work/etc/apk/"
+cp "$keys/"*.pub "$work/etc/apk/keys/"
+echo aarch64 > "$work/etc/apk/arch"
+"${phone[@]}" 'cat /etc/apk/world' > "$work/etc/apk/world"
+"${phone[@]}" 'cat /lib/apk/db/installed' > "$work/lib/apk/db/installed"
+installed=$(grep -c '^P:' "$work/lib/apk/db/installed")
+test -s "$work/etc/apk/world"
+awk -F '><' 'NF > 1 {print "Checksum pin: " $1}' "$work/etc/apk/world"
+apk=("$client" --root "$work" --arch aarch64 --no-progress)
+# Empty cache forces signature and availability checks for all indexes.
+"${apk[@]}" update
+"${apk[@]}" version -l '=<>?' > "$work/versions"
+awk -v installed="$installed" '
+    NR == 1 {next}
+    $2 == "=" {matched++; next}
+    {print; other++}
+    END {
+        printf "%d of %d installed package versions match the indexes.\n", matched, installed
+        if (matched + other != installed) {
+            print "Incomplete comparison. Check missing packages." > "/dev/stderr"
+            exit 1
+        }
+    }' "$work/versions"
+echo 'Dependency simulation on laptop only. This is not a security advisory scan.'
+"${apk[@]}" upgrade --simulate --no-scripts

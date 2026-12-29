@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+umask 077
+cd /etc/a2core-console
+if [ ! -s /etc/ssh/ssh_host_ed25519_key ]; then
+    ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+fi
+if [ ! -s server.key ]; then
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out server.key.new
+    chown root:nginx server.key.new
+    chmod 640 server.key.new
+    mv server.key.new server.key
+fi
+# An atomic replacement of the starter symlink commits the new web login.
+if [ -L users ]; then
+    if [ ! -s setup-code ]; then
+        openssl rand -hex 6 > code.new
+        chown root:video code.new
+        chmod 640 code.new
+        mv code.new setup-code
+    fi
+    if [ ! -s starter ]; then
+        hash=$(printf '%s\n' a2core-setup | openssl passwd -6 -stdin)
+        printf 'operator:%s\n' "$hash" > starter.new
+        chown root:nginx starter.new
+        chmod 640 starter.new
+        mv starter.new starter
+    fi
+else
+    test -s users
+    rm -f setup-code starter
+fi

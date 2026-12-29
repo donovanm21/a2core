@@ -1,0 +1,2 @@
+# Unified diff context adds a space before empty lines and kernel tabs.
+*.patch whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab

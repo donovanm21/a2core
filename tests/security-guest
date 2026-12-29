@@ -1,0 +1,27 @@
+#!/bin/sh
+# Disposable ARM64 VM only. Replace its on-disk certificate with a short one.
+set -eu
+test -b /dev/vda
+test ! -e /sys/firmware/devicetree/base/soc@0/i2c@13870000
+systemctl is-active --quiet a2core-firewall
+systemctl is-active --quiet a2core-security.timer
+for unit in nginx dnsmasq ttyd nftables rtkit-daemon; do
+    test "$(systemctl is-enabled "$unit.service" || :)" = masked
+done
+cd /etc/a2core-console
+/usr/local/bin/a2core-security
+cp server.crt old.crt
+systemctl start a2core-security.service
+cmp old.crt server.crt
+ip=$(nmcli -g IP4.ADDRESS dev show eth0 | head -1 | cut -d/ -f1)
+name=$(hostname)
+openssl req -new -x509 -key server.key -days 2 -subj "/CN=$name" \
+    -addext "subjectAltName=IP:$ip,DNS:$name,DNS:$name.local" -out server.crt
+cp server.crt short.crt
+pid=$(systemctl show a2core-console -p MainPID --value)
+systemctl start a2core-security.service || { journalctl -u a2core-security -b --no-pager; exit 1; }
+test "$pid" = "$(systemctl show a2core-console -p MainPID --value)"
+! cmp -s short.crt server.crt || exit 1
+openssl x509 -in server.crt -noout -checkend 1209600
+/usr/local/bin/a2core-security
+echo "Healthy certificates retained. Expiring certificate renewed without restarting nginx."

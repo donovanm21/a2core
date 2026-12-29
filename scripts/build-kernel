@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Cross-build host artifacts only. Never writes to a device or /boot.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+jobs=${JOBS:-$(nproc)}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || { echo 'JOBS must be a positive integer' >&2; exit 1; }
+source "$root/kernel/sources.sh"
+for tool in clang ld.lld llvm-objcopy make bc flex bison patch zstd fdtget depmod modinfo; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+done
+
+pmaports=1c42a1c1de98a0f5261f3084bd9346a23cb97a33
+base="config-postmarketos-exynos7870.aarch64"
+fetch "$base" \
+    "https://gitlab.nura.eco/nura/pmaports/-/raw/$pmaports/device/testing/linux-postmarketos-exynos7870/$base" \
+    8601e1eb16aa0e3f9ddc52f8ef719c3c882759c80fc391aafa0ca900247368f21e3d0244f44922bab7fafbf705811cf4c91877c098af562685dbb054322377ba
+
+build="$cache/$kernel_dir"
+config=("$cache/$base" "$root/kernel/a2core-server.config")
+extra=()
+if [[ $version == 6.15 ]]; then
+    prepare="$root/kernel/prepare-source"
+    # Upstream fix for a Clang 21 false positive in advisor_mode_show().
+    ksm=153ad566724fe6f57b14f66e9726d295d22e576d
+    fetch "$ksm.patch" "https://github.com/torvalds/linux/commit/$ksm.patch" \
+        7db49d195e8034aca257d8d0673cfef2b9c2ce833332c9bae46274ef5d345da5af6fee46a3f3466a75e1771c4815794a87c8190aaccecdcd7c35195362234178
+else
+    prepare="$root/kernel/prepare-6.18"
+    sed '/^CONFIG_CRYPTO_LIB_CURVE25519_GENERIC=/d' "$cache/$base" > "$work/base"
+    config[0]="$work/base"
+    config+=("$root/kernel/6.18.config")
+    extra=(PHY_EXYNOS5_USBDRD=y RMI4_I2C=m RMI4_F12=y MFD_SEC_I2C=y REGULATOR_S2MPS11=y RTC_DRV_S5M=y NETFILTER_XTABLES_LEGACY=y)
+fi
+src="$build/linux-$version"
+out="$build/out"
+mkdir -p "$out"
+exec 9>"$build/build.lock"
+flock -n 9 || { echo 'Build already in progress' >&2; exit 1; }
+# Avoid double-patching on an incremental build.
+stamp=$(sha256sum "$prepare" | cut -d' ' -f1)
+if [[ $version == 6.18 ]]; then
+    stamp=$(cat "$prepare" "$root/kernel/a2core-gpu.patch" "$root/kernel/a2core-6.18.patch" | sha256sum | cut -d' ' -f1)
+fi
+if [[ ! -d $src ]]; then
+    tar -xf "$archive" -C "$work"
+    tar -xzf "patches-$rev.tar.gz" -C "$work" --wildcards \
+        "mainline-patches-$rev/devicetrees/*" \
+        "mainline-patches-$rev/patches/000[2456]-*" \
+        "mainline-patches-$rev/patches/0019-*" \
+        "mainline-patches-$rev/patches/002[34]-*"
+    "$prepare" "$work/linux-$version" "$work/mainline-patches-$rev"
+    if [[ $version == 6.15 ]]; then
+        patch -d "$work/linux-$version" -p1 --batch --forward --fuzz=0 < "$ksm.patch"
+    fi
+    printf '%s\n' "$rev $stamp ${ksm:-$version}" > "$work/linux-$version/.a2core-source"
+    mv "$work/linux-$version" "$src"
+elif [[ $(cat "$src/.a2core-source" 2>/dev/null) != "$rev $stamp ${ksm:-$version}" ]]; then
+    echo "Move $build aside before building with a different patch set." >&2
+    exit 1
+fi
+
+export KBUILD_BUILD_USER=mobile KBUILD_BUILD_HOST=linux KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_TIMESTAMP='2026-12-26 00:00:00 UTC'
+kmake=(make -C "$src" ARCH=arm64 LLVM=1 O="$out" -j"$jobs")
+"$src/scripts/kconfig/merge_config.sh" -m -O "$out" "${config[@]}"
+"${kmake[@]}" olddefconfig
+for setting in ARCH_EXYNOS=y EFI_STUB=y MMC_DW_EXYNOS=y EXT4_FS=y EXT4_FS_SECURITY=y OVERLAY_FS=m USER_NS=y SECCOMP_FILTER=y BRCMFMAC=m \
+        BRCMFMAC_SDIO=y FW_LOADER_COMPRESS_ZSTD=y ZRAM=m WIREGUARD=m BATTERY_S2MU005_FG=y \
+        DRM_SIMPLEDRM=y BACKLIGHT_CLASS_DEVICE=y "${extra[@]}"; do
+    grep -Fxq "CONFIG_$setting" "$out/.config" || { echo "Missing $setting" >&2; exit 1; }
+done
+dtb=exynos7870-a2corelte.dtb
+nice -n 10 "${kmake[@]}" Image modules "exynos/$dtb"
+
+[[ $(cat "$out/include/config/kernel.release") == "$release" ]]
+stage="$work/stage"
+mkdir -p "$stage"
+"${kmake[@]}" -s modules_install INSTALL_MOD_PATH="$stage/usr" INSTALL_MOD_STRIP=1
+# Build the board modules against exactly the kernel that ships with them.
+for part in backlight charger; do
+    cp -r "$root/kernel/$part" "$work/$part"
+    "${kmake[@]}" -s M="$work/$part" modules
+    "${kmake[@]}" -s M="$work/$part" modules_install INSTALL_MOD_PATH="$stage/usr" INSTALL_MOD_STRIP=1
+done
+modules="$stage/usr/lib/modules/$release"
+rm -f "$modules/build" "$modules/source"
+test -s "$modules/modules.dep"
+for name in brcmfmac wireguard zram a2core_backlight a2core_i2c4 a2core_charger; do
+    module=$(find "$modules" -name "$name.ko.zst" -print -quit)
+    [[ -n $module && $(modinfo -F vermagic "$module") == "$release "* ]] || {
+        echo "Missing or mismatched $name module" >&2; exit 1;
+    }
+done
+
+bundle="$work/bundle"
+mkdir "$bundle"
+cp "$out/arch/arm64/boot/Image" "$out/arch/arm64/boot/dts/exynos/$dtb" "$out/System.map" "$bundle/"
+cp "$out/.config" "$bundle/config"
+"$src/scripts/extract-ikconfig" "$bundle/Image" | cmp - "$bundle/config"
+[[ $(fdtget "$bundle/$dtb" / compatible) == 'samsung,a2corelte samsung,exynos7870' ]]
+tar --sort=name --mtime="@0" --owner=0 --group=0 --numeric-owner -C "$stage" \
+    -cf "$bundle/modules.tar" "usr/lib/modules/$release"
+printf '%s\n' "$release" > "$bundle/kernel.release"
+(cd "$bundle" && sha256sum Image "$dtb" System.map config kernel.release modules.tar > SHA256SUMS)
+dest="$root/artifacts/$release"
+mkdir -p "$dest"
+cp "$bundle/"* "$dest/"
+(cd "$dest" && sha256sum -c SHA256SUMS)
+echo "Verified kernel artifacts in $dest"

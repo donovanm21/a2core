@@ -1,0 +1,42 @@
+#!/bin/sh
+# Runs as root. Only allow the profile provisioned for this image.
+set -eu
+export LC_ALL=C
+umask 077
+exec 9>/run/a2core-tls.lock
+flock -w 20 9
+iface=wlan0
+uuid=$(nmcli -g GENERAL.CON-UUID device show "$iface")
+[ -n "$uuid" ] && [ "$uuid" = "$(nmcli -g connection.uuid connection show a2core-wifi)" ] || exit 1
+ip=$(nmcli -g IP4.ADDRESS device show "$iface" | head -1 | cut -d/ -f1)
+subnet=$(/usr/sbin/ip -4 route show dev "$iface" proto kernel scope link | awk -v ip="$ip" '$1 ~ /^[0-9.]+\/[0-9]+$/ {for(i=1;i<NF;i++) if($i=="src" && $(i+1)==ip){print $1;exit}}')
+[ -n "$subnet" ] || exit 1
+name=$(cat /etc/hostname)
+printf '%s\n' "$name" | grep -Eq '^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$' || exit 1
+cd /etc/a2core-console
+if ! openssl x509 -in server.crt -noout -checkend 1209600 >/dev/null 2>&1 ||
+   ! openssl verify -trusted server.crt -verify_hostname "$name.local" server.crt >/dev/null 2>&1 ||
+   ! openssl verify -trusted server.crt -verify_ip "$ip" server.crt >/dev/null 2>&1; then
+    openssl req -new -x509 -key server.key -days 180 -subj "/CN=$name" \
+        -addext "subjectAltName=IP:$ip,DNS:$name,DNS:$name.local" \
+        -addext 'basicConstraints=critical,CA:FALSE' -addext 'extendedKeyUsage=serverAuth' -out server.crt.new
+    openssl verify -trusted server.crt.new -verify_hostname "$name.local" server.crt.new >/dev/null
+    openssl verify -trusted server.crt.new -verify_ip "$ip" server.crt.new >/dev/null
+    chmod 644 server.crt.new
+    mv server.crt.new server.crt
+    touch /run/a2core-tls-reload
+fi
+openssl x509 -in server.crt -noout -fingerprint -sha256 | cut -d= -f2 | tr -d ':' > fingerprint.new
+test "$(wc -c < fingerprint.new)" -eq 65
+chmod 644 fingerprint.new
+mv fingerprint.new fingerprint
+if [ "${1:-}" = --renew ]; then
+    if [ -f /run/a2core-tls-reload ]; then
+        systemctl kill --kill-whom=main --signal=HUP a2core-console.service
+        echo "Requested graceful HTTPS certificate reload"
+    fi
+    exit 0
+fi
+rm -f /run/a2core-tls-reload
+printf 'listen %s:443 ssl;\nserver_name %s %s %s.local;\nallow %s;\n' "$ip" "$ip" "$name" "$name" "$subnet" >/run/a2core-console/listen.conf
+chmod 644 /run/a2core-console/listen.conf

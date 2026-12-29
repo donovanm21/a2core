@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Boot a temporary snapshot with no external network access.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/kernel/profile.sh"
+base="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux/a2-build"
+cd "$HOME/.local/share/mobile-linux/private"
+sha256sum -c a2core.ext4.sha256
+kernel="$root/artifacts/$release"
+read_image() {
+    debugfs -R "cat /$1" a2core.ext4 2>/dev/null
+}
+read_image home/a2admin/.ssh/authorized_keys | cmp - client.pub
+read_image boot/vmlinuz | cmp - "$kernel/Image"
+dtb=exynos7870-a2corelte.dtb
+read_image "boot/dtbs/exynos/$dtb" | cmp - "$kernel/$dtb"
+profile=etc/NetworkManager/system-connections/a2core.nmconnection
+read_image "$profile" | cmp - <(tar xOf wifi-overlay.tar "$profile")
+echo "Verified phone kernel, device tree, authorized key and Wi-Fi profile"
+export A2CORE_PORT=${A2CORE_PORT:-22262}
+qemu="$base/test-tools/usr/bin/qemu-system-aarch64"
+work=$(mktemp -d "$PWD/boot-test.XXXXXXXX")
+# shellcheck disable=SC2329 # Registered with the EXIT trap.
+cleanup() {
+    if [[ -n ${pid:-} ]]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+vm=(-nodefaults -no-reboot -cpu cortex-a53 -smp 2 -m 896 -display none -monitor none
+    -serial stdio -device virtio-rng-device
+    -netdev "user,id=nic,restrict=on,hostfwd=tcp:127.0.0.1:$A2CORE_PORT-:22"
+    -device "virtio-net-device,netdev=nic")
+disk=a2core.ext4
+log=boot.log
+case ${1:-} in
+    "") mode=direct ;;
+    --efi) mode=sd ;;
+    --internal|--internal-reject) mode=userdata ;;
+    *) echo "Usage: test-rootfs [--efi | --internal | --internal-reject]" >&2; exit 2 ;;
+esac
+if [[ $mode != direct ]]; then
+    sha256sum -c "a2core-$mode.sha256"
+    boot="$root/artifacts/boot-a2corelte"
+    (cd "$boot" && sha256sum -c SHA256SUMS)
+    esp=a2core-esp.img
+    offset=1048576
+    if [[ $mode == userdata ]]; then
+        esp=a2core-userdata-esp.img
+        log=internal-boot.log
+        disk="$work/emmc.img"
+        # Synthetic phone GPT. Only BOOT and USERDATA are populated. No
+        # host device is opened. The chosen USERDATA start is test-only.
+        truncate -s 8G "$disk"
+        sgdisk -o -n 10:2048:+32M -c 10:BOOT -n 26:4194304:+5544M -c 26:USERDATA "$disk"
+        test "$(stat -c %s a2core-userdata.img)" = "$((5544*1048576))"
+        dd if="$boot/u-boot-a2corelte.img" of="$disk" bs=1M seek=1 conv=notrunc status=none
+        dd if=a2core-userdata.img of="$disk" bs=1M seek=2048 conv=sparse,notrunc status=none
+        sgdisk -v "$disk"
+        offset=$((2049*1048576))
+        vm+=(-bios "$base/../a2-boot/virt-internal/u-boot.bin")
+        if [[ $1 == --internal-reject ]]; then
+            # Invalidate just the filesystem UUID on the disposable test copy.
+            log=internal-reject.log
+            dd if=/dev/zero of="$disk" bs=1 count=16 seek=$((2177*1048576+1128)) conv=notrunc status=none
+        fi
+    else
+        log=efi-boot.log
+        disk="$work/sd.img"
+        cp --sparse=always a2core-sd.img "$disk"
+        cmp -n 1073741824 a2core.ext4 "$disk" 0 135266304
+        vm+=(-bios "$base/../a2-boot/virt/u-boot.bin")
+    fi
+    mtype -i "$esp" ::/EFI/BOOT/BOOTAA64.EFI | cmp - "$boot/BOOTAA64.EFI"
+    mtype -i "$esp" ::/linux.efi | cmp - "$kernel/Image"
+    mtype -i "$esp" "::/dtbs/exynos/$dtb" | cmp - "$kernel/$dtb"
+    cmp -n 134217728 "$esp" "$disk" 0 "$offset"
+    # Only hardware-specific inputs are replaced on this disposable copy.
+    "$qemu" "${vm[@]}" -machine "virt,dumpdtb=$work/virt.dtb"
+    # Confirm the loader replaces the firmware DTB with the file from the ESP.
+    fdtput -t s "$work/virt.dtb" / model a2core-efi-test
+    mcopy -o -i "$disk@@$offset" "$work/virt.dtb" "::/dtbs/exynos/$dtb"
+    mcopy -o -i "$disk@@$offset" "$base/$kernel_dir/Image.virt" ::/linux.efi
+else
+    vm+=(-kernel "$base/$kernel_dir/Image.virt" -append 'console=ttyAMA0 root=/dev/vda rootwait rw panic=1 systemd.show_status=1')
+fi
+if [[ ${1:-} == --internal-reject ]]; then
+    timeout 75 "$qemu" "${vm[@]}" -machine virt \
+        -drive "if=none,id=disk,file=$disk,format=raw,snapshot=on" -device virtio-blk-device,drive=disk >"$log" 2>&1
+    grep -F 'A2CORE: mapping /dev/vda26' "$log"
+    grep -F 'A2CORE: internal root unavailable' "$log"
+    if grep -Eq 'EXT4-fs .*mounted filesystem|verified nested ext4|Kernel panic' "$log"; then
+        echo 'Unexpected mount or kernel panic during rejection test' >&2
+        exit 1
+    fi
+    echo 'Mismatched ext4 UUID rejected before mount'
+    exit 0
+fi
+"$qemu" "${vm[@]}" -machine virt \
+    -drive "if=none,id=disk,file=$disk,format=raw,snapshot=on" -device virtio-blk-device,drive=disk >"$log" 2>&1 &
+pid=$!
+for _ in {1..60}; do
+    if grep -Eq 'A2CORE: internal root unavailable|Kernel panic' "$log"; then
+        tail -20 "$log"
+        exit 1
+    fi
+    kill -0 "$pid" || { tail -30 "$log"; exit 1; }
+    if "$root/scripts/connect" 127.0.0.1 true 2>ssh-test.log; then
+        "$root/scripts/connect" 127.0.0.1 'set -e
+            id
+            test "$(id -un)" = a2admin
+            test "$(doas -n id -u)" = 0
+            uname -mr
+            for unit in sshd NetworkManager wpa_supplicant systemd-resolved postmarketos-zram-swap; do
+                systemctl is-active --quiet "$unit" || { echo "$unit inactive"; exit 1; }
+            done
+            policy=$(doas -n /usr/sbin/sshd.pam -T)
+            for setting in "permitrootlogin no" "passwordauthentication no" "authenticationmethods publickey" "kbdinteractiveauthentication no" "allowusers a2admin"; do
+                echo "$policy" | grep -Fix "$setting"
+            done
+            profile=$(doas -n nmcli -g connection.autoconnect,connection.autoconnect-retries,802-11-wireless.band,ipv4.method,802-11-wireless-security.key-mgmt connection show a2core-wifi)
+            test "$profile" = "$(printf "%s\n" yes 0 bg auto wpa-psk)"
+            test "$(doas -n stat -c %u:%g:%a /etc/NetworkManager/system-connections/a2core.nmconnection)" = 0:0:600
+            doas -n modprobe brcmfmac
+            test -e /sys/module/brcmfmac
+            for ext in bin clm_blob txt; do
+                test -s "/usr/lib/firmware/brcm/brcmfmac43430b0-sdio.$ext.zst"
+            done
+            grep "^/dev/zram" /proc/swaps
+            failed=$(systemctl --failed --no-legend --no-pager)
+            test -z "$failed" || { echo "$failed"; exit 1; }
+            df -h /
+        '
+        if [[ $mode != direct ]]; then
+            "$root/scripts/connect" 127.0.0.1 'test -d /sys/firmware/efi && grep -F root=PARTUUID= /proc/cmdline'
+            grep -F 'Machine model: a2core-efi-test' "$log"
+        fi
+        if [[ $mode == userdata ]]; then
+            grep -F 'A2CORE: mapping /dev/vda26' "$log"
+            grep -F 'A2CORE: verified nested ext4 on /dev/loop0p2' "$log"
+            "$root/scripts/connect" 127.0.0.1 'set -e
+                test "$(cat /sys/class/block/loop0p2/size)" = 11087872
+                test "$(cat /sys/class/block/loop0/loop/backing_file)" = /dev/vda26
+                grep -F " $(cat /sys/class/block/loop0p2/dev) / / rw" /proc/self/mountinfo
+            '
+        fi
+        echo "SSH login and network services verified"
+        exit 0
+    fi
+    sleep 2
+done
+tail -30 "$log"
+cat ssh-test.log
+exit 1

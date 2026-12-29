@@ -1,0 +1,8 @@
+[Unit]
+Description=Check and accept a trial A2 Core release
+After=a2core-wifi.service a2core-identity.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/a2core-update assess
+TimeoutStartSec=10min

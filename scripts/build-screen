@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$root/artifacts/screen"
+cd "$root/artifacts/screen"
+python3 "$root/screen/art.py"
+gcc -O2 -std=gnu11 -Wall -Wextra -Werror "$root/tests/test_controls.c" -o test-controls
+./test-controls
+flags=(-O2 -std=gnu11 -Wall -Wextra -Werror "$root/screen/screen.c" "$root/screen/embed.S" -lm)
+sysroot=()
+if [[ -n ${B:-} && -d $B/tools/usr/aarch64-linux-gnu/lib ]]; then
+    sysroot=(--sysroot="$B/tools")
+fi
+"${CROSS_COMPILE:-aarch64-linux-gnu-}gcc" -static -s "${sysroot[@]}" "${flags[@]}" -o a2core-screen
+gcc -DPREVIEW "${flags[@]}" -o preview
+for state in online offline setup hotspot warm paused; do
+    TZ=UTC ./preview "--$state" | python3 "$root/screen/capture.py" "$state.png"
+done

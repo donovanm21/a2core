@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Build a private GPT microSD or nested USERDATA image entirely in ordinary files.
+set -euo pipefail
+umask 077
+case ${1:-} in
+    "") target=sd ;;
+    --internal) target=userdata ;;
+    *) echo "Usage: build-efi [--internal]" >&2; exit 2 ;;
+esac
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/kernel/profile.sh"
+kernel="$root/artifacts/$release"
+boot="$root/artifacts/boot-a2corelte"
+private="${A2CORE_IMAGE_DIR:-$HOME/.local/share/mobile-linux/private}"
+cd "$private"
+sha256sum -c a2core.ext4.sha256
+(cd "$kernel" && sha256sum -c SHA256SUMS)
+(cd "$boot" && sha256sum -c SHA256SUMS)
+test "$(stat -c %s a2core.ext4)" = 1073741824
+for flag in EFI_STUB EFI_PARTITION EXT4_FS MMC_BLOCK MMC_DW_EXYNOS DEVTMPFS_MOUNT; do
+    grep -qx "CONFIG_$flag=y" "$kernel/config"
+done
+work=$(mktemp -d "$private/efi.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+dtb=exynos7870-a2corelte.dtb
+disk=a2core-$target.img
+esp=a2core-esp.img
+rootfs="$private/a2core.ext4"
+size=1154
+rootmib=1024
+extras=()
+if [[ $target == userdata ]]; then
+    # Exact SM-A260F USERDATA capacity reported by the connected phone.
+    size=5544
+    rootmib=$((size - 130))
+    esp=a2core-userdata-esp.img
+    for flag in BLK_DEV_INITRD RD_GZIP BLK_DEV_LOOP PROC_FS SYSFS; do
+        grep -qx "CONFIG_$flag=y" "$kernel/config"
+    done
+    grep -qx CONFIG_BLKMAP=y "$boot/config"
+    cp --sparse=always "$rootfs" expanded.ext4
+    rootfs=expanded.ext4
+    e2fsck -fp "$rootfs"
+    resize2fs "$rootfs" "${rootmib}M"
+    e2fsck -fn "$rootfs"
+    mkdir -p ram/{bin,dev,proc,sys,newroot}
+    busybox="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux/a2-build/test-tools/initrd/usr/bin/busybox"
+    cp "$busybox" ram/bin/
+    ln -s busybox ram/bin/sh
+    cp "$root/rootfs/internal-init" ram/init
+    blkid -p -s UUID -o value "$rootfs" | tr -d '-' >ram/root-id
+    grep -Eq '^[0-9a-f]{32}$' ram/root-id
+    (cd ram && find . -print0 | cpio --null -o -H newc --owner=0:0 --quiet | gzip -n -9) >initramfs.gz
+    extras=(initramfs.gz)
+fi
+# 1 MiB reserved at either end and a 128 MiB ESP.
+test "$(stat -c %s "$rootfs")" = "$((rootmib*1048576))"
+truncate -s "${size}M" "$disk"
+sgdisk -o -n 1:2048:+128M -t 1:ef00 -c 1:pmOS_boot \
+    -n "2:264192:+${rootmib}M" -t 2:8300 -c 2:pmOS_root "$disk"
+rootid=$(LC_ALL=C sgdisk -i 2 "$disk" | awk '/Partition unique GUID/ {print tolower($4)}')
+[[ $rootid =~ ^[0-9a-f-]{36}$ ]]
+mkdir -p EFI/BOOT loader/entries dtbs/exynos
+cp "$boot/BOOTAA64.EFI" EFI/BOOT/
+cp "$kernel/Image" linux.efi
+cp "$kernel/$dtb" dtbs/exynos/
+cat > loader/loader.conf <<'CONF'
+default a2core.conf
+timeout 0
+editor no
+CONF
+cat > loader/entries/a2core.conf <<CONF
+title A2 Core Linux Server
+linux /linux.efi
+devicetree /dtbs/exynos/$dtb
+CONF
+if [[ $target == userdata ]]; then
+    echo 'initrd /initramfs.gz' >>loader/entries/a2core.conf
+fi
+cat >>loader/entries/a2core.conf <<CONF
+options root=PARTUUID=$rootid rootwait rw rootfstype=ext4 initcall_blacklist=efifb_driver_init
+CONF
+truncate -s 128M "$esp"
+mkfs.fat -F 32 -h 2048 -n PMOS_BOOT "$esp"
+mcopy -s -i "$esp" EFI loader dtbs linux.efi "${extras[@]}" ::/
+fsck.fat -vn "$esp" | tail -1
+for f in EFI/BOOT/BOOTAA64.EFI loader/loader.conf loader/entries/a2core.conf linux.efi dtbs/exynos/"$dtb" "${extras[@]}"; do
+    mtype -i "$esp" "::/$f" | cmp - "$f"
+done
+dd if="$esp" of="$disk" bs=1M seek=1 conv=sparse,notrunc status=none
+dd if="$rootfs" of="$disk" bs=1M seek=129 conv=sparse,notrunc status=none
+sgdisk -v "$disk"
+cmp -n 134217728 "$esp" "$disk" 0 1048576
+cmp -n "$((rootmib*1048576))" "$rootfs" "$disk" 0 135266304
+sha256sum "$disk" "$esp" > "a2core-$target.sha256"
+mv "$disk" "$esp" "a2core-$target.sha256" "$private/"
+echo "Private $target image built, root PARTUUID=$rootid"

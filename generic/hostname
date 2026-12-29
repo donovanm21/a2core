@@ -1,0 +1,16 @@
+#!/bin/sh
+# Set the name once, before NetworkManager sends DHCP requests. No serial/MAC.
+set -eu
+umask 022
+name=$(cat /etc/hostname)
+if [ "$name" = a2core ]; then
+    suffix=$(openssl rand -hex 4)
+    name="a2core-$suffix"
+    printf '%s\n' "$name" > /etc/hostname.a2-new
+    chmod 644 /etc/hostname.a2-new
+    mv /etc/hostname.a2-new /etc/hostname
+fi
+if [ "$(hostname)" != "$name" ]; then hostname "$name"; fi
+if grep -qx '127.0.0.1 localhost a2core' /etc/hosts; then
+    sed -i "s/^127[.]0[.]0[.]1 localhost a2core$/127.0.0.1 localhost $name/" /etc/hosts
+fi

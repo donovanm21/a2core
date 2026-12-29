@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Inject the chosen Wi-Fi and optional SSH public key into a private copy only."""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader('wifi', str(root/'scripts/prepare-wifi'))
+wifi = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(wifi)
+
+
+def put(image, src, target, uid=0, mode=0o600):
+    def debug(cmd):
+        return subprocess.check_output(['debugfs', '-w', '-R', cmd, image], stderr=subprocess.DEVNULL)
+    debug(f'write {src} {target}')
+    for key, value in [('uid', uid), ('gid', uid), ('mode', 0o100000 | mode)]:
+        debug(f'set_inode_field {target} {key} {value}')
+    stat = debug(f'stat {target}').split()
+    if (debug(f'cat {target}') != Path(src).read_bytes()
+            or int(stat[stat.index(b'User:')+1]) != uid
+            or int(stat[stat.index(b'Group:')+1]) != uid
+            or int(stat[stat.index(b'Mode:')+1], 8) != mode):
+        raise SystemExit(f'Failed to install {target}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('profile', help='saved WPA2 Personal connection')
+    parser.add_argument('--key', type=Path, help='optional Ed25519 public key')
+    args = parser.parse_args()
+    os.umask(0o077)
+    profile = wifi.build_profile(args.profile)
+    key = None
+    if args.key:
+        fields = args.key.read_bytes().strip().split()
+        if len(fields) < 2 or fields[0] != b'ssh-ed25519':
+            raise SystemExit('Expected an Ed25519 public key.')
+        key = b' '.join(fields[:2]) + b'\n'
+    private = Path.home()/'.local/share/mobile-linux/provisioned'
+    private.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base = root/'artifacts/generic'
+    subprocess.run(['sha256sum','-c','a2core.ext4.sha256'],cwd=base,check=True)
+    with tempfile.TemporaryDirectory(dir=private) as temp:
+        os.chdir(temp)
+        img = 'a2core.ext4'
+        shutil.copyfile(base/img, img)
+        Path('wifi').write_bytes(profile)
+        put(img, 'wifi', '/etc/NetworkManager/system-connections/a2core.nmconnection')
+        if key:
+            Path('key.pub').write_bytes(key)
+            subprocess.run(['ssh-keygen','-l','-f','key.pub'],check=True,stdout=subprocess.DEVNULL)
+            put(img, 'key.pub', '/home/operator/.ssh/authorized_keys', 1000)
+        subprocess.run(['e2fsck','-fn',img],check=True)
+        with open(img+'.sha256','w') as out:
+            subprocess.run(['sha256sum',img],stdout=out,check=True)
+        env = dict(os.environ, A2CORE_IMAGE_DIR=temp)
+        subprocess.run([root/'scripts/build-efi','--internal'],env=env,check=True)
+        subprocess.run([root/'scripts/pack-userdata'],env=env,check=True)
+        out = Path(temp).with_name('device-'+Path(temp).name)
+        out.mkdir(mode=0o700)
+        for name in ('a2core-userdata.simg','a2core-userdata.simg.sha256'):
+            Path(name).replace(out/name)
+        os.chdir(private)
+    print('Private image (contains Wi-Fi credentials):',out/'a2core-userdata.simg')
+
+
+if __name__ == '__main__':
+    main()

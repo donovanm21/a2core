@@ -1,0 +1,17 @@
+#!/bin/sh
+# Only listen on the address assigned to the pinned Wi-Fi profile.
+set -eu
+export LC_ALL=C
+uuid=$(nmcli -g GENERAL.CON-UUID device show wlan0)
+profile=/etc/a2core-console/profile
+[ -n "$uuid" ] && [ "$uuid" = "$(sed -n 1p "$profile")" ] || exit 1
+expected=$(sed -n 2p "$profile")
+prefix=$(sed -n 3p "$profile")
+[ -n "$expected" ] && [ -n "$prefix" ] || exit 1
+ssid=$(nmcli -t -e no -f IN-USE,SSID device wifi list ifname wlan0 --rescan no | grep '^\*:' || :)
+[ "$ssid" = "*:$expected" ] || exit 1
+address=$(nmcli -g IP4.ADDRESS device show wlan0 | head -1)
+case "$address" in "$prefix".*/24) ;; *) exit 1 ;; esac
+ip=${address%/*}
+case "$ip" in *[!0-9.]*) exit 1 ;; esac
+printf 'listen %s:443 ssl;\nserver_name %s a2core a2core.local;\nallow %s.0/24;\n' "$ip" "$ip" "$prefix" > /run/a2core-console/listen.conf

@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Stage a private, system-wide WPA2 profile for the phone's Linux filesystem."""
+import argparse
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
+
+
+def read_field(profile, field, secret=False):
+    args = ["nmcli", "--escape", "no", "--get-values", field]
+    if secret:
+        args.append("--show-secrets")
+    value = subprocess.check_output(args + ["connection", "show", "id", profile])
+    return value.removesuffix(b"\n")
+
+
+def build_profile(profile):
+    ssid = read_field(profile, "802-11-wireless.ssid")
+    if not 1 <= len(ssid) <= 32 or b"\n" in ssid:
+        raise SystemExit("Expected a single Wi-Fi connection with a valid SSID.")
+    if read_field(profile, "802-11-wireless-security.key-mgmt") != b"wpa-psk":
+        raise SystemExit("This setup requires WPA2 Personal.")
+    secret = read_field(profile, "802-11-wireless-security.psk", secret=True)
+    if re.fullmatch(rb"[0-9a-fA-F]{64}", secret):
+        key = secret.lower()
+    elif 8 <= len(secret) <= 63 and secret != b"<hidden>" and b"\n" not in secret:
+        key = hashlib.pbkdf2_hmac("sha1", secret, ssid, 4096, 32).hex().encode()
+    else:
+        raise SystemExit("No usable saved WPA2 key. Check access to this profile.")
+
+    # Let NetworkManager handle SSID escaping. Keep key material out of argv.
+    template = subprocess.check_output([
+        "nmcli", "--offline", "connection", "add", "type", "wifi",
+        "con-name", "a2core-wifi", "ifname", "*", "ssid", ssid,
+        "wifi.band", "bg", "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.proto", "rsn",
+        "wifi-sec.psk", "0" * 64, "connection.autoconnect", "yes",
+        "connection.autoconnect-retries", "0", "connection.mdns", "yes", "ipv4.method", "auto",
+        "ipv6.method", "auto",
+    ])
+    placeholder = b"\npsk=" + b"0" * 64 + b"\n"
+    if template.count(placeholder) != 1:
+        raise SystemExit("Unexpected NetworkManager keyfile format.")
+    data = template.replace(placeholder, b"\npsk=" + key + b"\n")
+    # Parse again offline without installing a profile on the build host.
+    check = subprocess.run(
+        ["nmcli", "--offline", "connection", "modify", "connection.autoconnect", "yes"],
+        input=data, capture_output=True,
+    )
+    if check.returncode or b"\npsk=" + key + b"\n" not in check.stdout:
+        raise SystemExit("NetworkManager rejected the profile.")
+    return data
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", help="Name of the saved NetworkManager connection")
+    args = parser.parse_args()
+    os.umask(0o077)
+    data = build_profile(args.profile)
+    private = Path.home() / ".local/share/mobile-linux/private"
+    private.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if private.is_symlink() or private.stat().st_uid != os.getuid():
+        raise SystemExit("Expected a private directory owned by this user.")
+    private.chmod(0o700)
+    target = private / "wifi-overlay.tar"
+    with tempfile.TemporaryDirectory(dir=private) as work:
+        tmp = Path(work) / "wifi.tar"
+        with tarfile.open(tmp, "w") as archive:
+            info = tarfile.TarInfo("etc/NetworkManager/system-connections/a2core.nmconnection")
+            info.mode = 0o600
+            info.uid = info.gid = 0
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+            # Enable both services on the target, even if presets were skipped
+            # while assembling a minimal systemd image.
+            for unit in ("NetworkManager.service", "wpa_supplicant.service"):
+                link = tarfile.TarInfo(f"etc/systemd/system/multi-user.target.wants/{unit}")
+                link.type = tarfile.SYMTYPE
+                link.mode = 0o777
+                link.linkname = f"../../../../usr/lib/systemd/system/{unit}"
+                archive.addfile(link)
+        tmp.replace(target)
+    print(f"Validated private Wi-Fi overlay: {target}")
+
+
+if __name__ == "__main__":
+    main()

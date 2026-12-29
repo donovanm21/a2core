@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$1"
+patchset=$2
+# USB PHY, fuel gauge, A2 Core touchscreen, Wi-Fi SDIO PIO mode.
+for id in 0002 0004 0005 0006 0019 0023 0024; do
+    patch -p1 --batch --forward --fuzz=0 < "$patchset"/patches/"$id"-*.patch
+done
+dts=arch/arm64/boot/dts/exynos
+cp "$patchset"/devicetrees/{exynos7870-a2corelte.dts,exynos7870.dtsi,exynos7870-pinctrl.dtsi} "$dts/"
+if ! grep -Fq 'exynos7870-a2corelte.dtb' "$dts/Makefile"; then
+    # shellcheck disable=SC2016 # Keep the Make variable literal.
+    echo 'dtb-$(CONFIG_ARCH_EXYNOS) += exynos7870-a2corelte.dtb' >> "$dts/Makefile"
+fi

@@ -1,0 +1,6 @@
+--- a/exynos7870-a2corelte.dts
++++ b/exynos7870-a2corelte.dts
+@@ -127,2 +127,3 @@
+ &gpu {
++	mali-supply = <&vdd_buck2>;
+ 	status = "okay";

@@ -1,0 +1,5 @@
+# Keep the web session independent of the SSH login shell.
+umask 022
+export TZ=UTC
+PS1='\[\033[1;36m\]\u@\h\[\033[0m\] \[\033[1;34m\]\w\[\033[0m\] \$ '
+if [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi

@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Guided SM-A260F install on Linux. No device access without an explicit mode."""
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+CACHE = Path.home() / ".cache/mobile-linux"
+USB = Path("/sys/bus/usb/devices")
+BOOT = ROOT / "artifacts/boot-a2corelte/u-boot-a2corelte.img"
+IMAGE = ROOT / "artifacts/generic/a2core-userdata.simg"
+MIB = 1024 ** 2
+CHUNK = 16 * MIB
+CAPACITY = 5544 * MIB
+# Samsung stock A2CORELTE_MEA_OPEN.pit, header and all entries without signature.
+PIT_HASH = "981d815813ab78598fa69ebe5adb1c83e285d74763ff1d5c752cc8ad1161ad71"
+VARS = {
+    "product": "samsung-a2corelte", "platform": "exynos7870",
+    "version-bootloader": "U-Boot 2026.10",
+    "max-download-size": 112 * MIB, "partition-size:boot": 32 * MIB,
+    "partition-size:recovery": 38 * MIB, "partition-size:userdata": CAPACITY,
+}
+TOOLS = {"adb": "adb", "heimdall": "stock/tools/usr/bin/heimdall",
+         "fastboot": "fastboot-ubuntu/fastboot"}
+
+
+class Stop(Exception):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Stop(reason)
+
+
+def tool(name):
+    override = os.environ.get(name.upper())
+    cached = CACHE / TOOLS[name]
+    result = shutil.which(override or name)
+    if not result and not override and os.access(cached, os.X_OK):
+        result = str(cached)
+    require(result, f"Install {name} or set {name.upper()} to its executable path.")
+    return result
+
+
+def run(name, *args, timeout=20):
+    # Capture tool output. Device lists and USB errors can contain identifiers.
+    command = [tool(name), *args]
+    options = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                   errors="replace", stdin=subprocess.DEVNULL)
+    try:
+        if timeout is None:
+            # Allow slow sparse fills to finish. Show only sanitized progress.
+            lines = []
+            with subprocess.Popen(command, **options) as proc:
+                for line in proc.stdout:
+                    lines.append(line)
+                    match = re.search(r"Sending sparse 'userdata'\s+(\d+/\d+).*OKAY", line)
+                    if match:
+                        print(f"Sent {match[1]}. Waiting for the phone to finish writing...", flush=True)
+            output = "".join(lines)
+        else:
+            proc = subprocess.run(command, timeout=timeout, **options)
+            output = proc.stdout
+    except subprocess.TimeoutExpired:
+        raise Stop(f"{name} timed out. Check USB and the phone screen.") from None
+    if proc.returncode or re.search(r'(?im)(?:\bFAILED\b|^\s*ERROR:)', output):
+        hint = "Check the phone screen, connection, permissions and current mode."
+        if "unauthorized" in output:
+            hint = "Unlock Android and approve USB debugging."
+        elif "permission" in output.lower() or "libusb error: -3" in output:
+            hint = "Check USB access. See the udev instructions in INSTALL.md."
+        raise Stop(f"{name} failed. {hint}")
+    return output
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(MIB), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def verified_copy(src, manifest, folder):
+    matches = [m[1] for line in manifest.read_text().splitlines()
+               if (m := re.fullmatch(r"([0-9a-f]{64}) [ *]" + re.escape(src.name), line))]
+    require(len(matches) == 1, f"Missing or ambiguous checksum for {src.name}")
+    target = folder / src.name
+    shutil.copyfile(src, target)
+    require(digest(target) == matches[0], f"SHA-256 mismatch for {src.name}")
+    print(f"Verified {src.name}  {matches[0]}", flush=True)
+    return target
+
+
+def validate_sparse(image):
+    size = image.stat().st_size
+    with image.open("rb") as f:
+        magic, major, minor, hdr, chunk_hdr, block, blocks, count, _ = struct.unpack("<I4H4I", f.read(28))
+        require((magic, major, minor, hdr, chunk_hdr, block) == (0xed26ff3a, 1, 0, 28, 12, 4096)
+                and blocks * block == CAPACITY, "Expected a 5544 MiB Android sparse image.")
+        total = 0
+        for _ in range(count):
+            kind, _, n, length = struct.unpack("<HHII", f.read(12))
+            # The project's img2simg output fully covers the disk with RAW and FILL.
+            require(n and kind in (0xcac1, 0xcac2) and
+                    length == 12 + (n * block if kind == 0xcac1 else 4),
+                    "Unexpected or invalid sparse chunk.")
+            total += n
+            f.seek(length - 12, 1)
+        require(total == blocks and f.tell() == size, "Sparse image truncated or has trailing data.")
+
+
+def prepare(folder):
+    boot = verified_copy(BOOT, BOOT.parent / "SHA256SUMS", folder)
+    image = verified_copy(IMAGE, IMAGE.with_suffix(".simg.sha256"), folder)
+    require(0 < boot.stat().st_size <= 32 * MIB and boot.read_bytes().startswith(b"ANDROID!"),
+            "Invalid Android BOOT container.")
+    validate_sparse(image)
+    return boot, image
+
+
+def port_name(text):
+    m = re.fullmatch(r"usb:(\d+-\d+(?:\.\d+)*)", text)
+    require(m, "Cannot verify the physical USB port. Use Linux platform-tools and a direct USB cable.")
+    return m[1]
+
+
+def android():
+    def adb(*args):
+        lines = run("adb", "-d", *args).strip().splitlines()
+        require(lines, "Empty ADB reply. Check the USB cable and phone authorization.")
+        return lines[-1]
+    require(adb("get-state") == "device", "Connect one authorized Android USB device.")
+    port = port_name(adb("get-devpath"))
+    report = run("adb", "-d", "shell", """
+        for k in ro.product.model ro.product.device ro.bootloader ro.boot.flash.locked ro.boot.verifiedbootstate; do
+            echo "$k=$(getprop "$k")"
+        done
+        dumpsys battery | grep -E '^[[:space:]]*level:'
+        for p in BOOT RECOVERY USERDATA; do
+            echo "$p=$(readlink /dev/block/platform/13540000.dwmmc0/by-name/$p)"
+        done
+        cat /proc/partitions
+    """)
+    props = dict(row.split("=", 1) for row in report.splitlines() if "=" in row)
+    require(props.get("ro.product.model") == "SM-A260F" and
+            props.get("ro.product.device") == "a2corelte", "Expected Samsung SM-A260F / a2corelte.")
+    build = props.get("ro.bootloader", "")
+    require(re.fullmatch(r"A260F[A-Z0-9]+", build), "Unexpected Samsung bootloader.")
+    print(f"SM-A260F / a2corelte, bootloader {build}. Keep matching stock firmware for recovery.")
+    require(props.get("ro.boot.flash.locked") == "0" and
+            props.get("ro.boot.verifiedbootstate") == "orange",
+            "Android must report flash.locked=0 and verified boot orange. Unlocking is manual.")
+    battery = re.search(r"(?m)^\s*level:\s*(\d+)\s*$", report)
+    require(battery and 50 <= int(battery[1]) <= 100, "Charge to at least 50% and check Android battery reporting.")
+    for name, number in (("BOOT", 10), ("RECOVERY", 11), ("USERDATA", 26)):
+        dev = f"mmcblk0p{number}"
+        match = re.search(rf"(?m)^\s*\d+\s+\d+\s+(\d+)\s+{dev}\s*$", report)
+        require(props.get(name) == "/dev/block/" + dev and match and
+                int(match[1]) * 1024 == VARS["partition-size:" + name.lower()],
+                f"Android {name} mapping or size mismatch.")
+    require(port_name(adb("get-devpath")) == port, "Android USB path changed.")
+    print(f"Battery {battery[1]}%. Unlock state and Android partition sizes verified.")
+    return port
+
+
+def download_ports():
+    ports = []
+    for path in USB.glob("*-*"):
+        try:
+            if (path / "idVendor").read_text().strip() == "04e8":
+                pid = (path / "idProduct").read_text().strip()
+                if pid in ("685d", "6601", "68c3"):
+                    ports.append((path.name, pid))
+        except FileNotFoundError:
+            continue
+    return ports
+
+
+def validate_pit(blob):
+    require(len(blob) >= 4120 and struct.unpack_from("<II", blob) == (0x12349876, 31)
+            and hashlib.sha256(blob[:4120]).hexdigest() == PIT_HASH,
+            "PIT differs from the verified 31-entry SM-A260F layout. Do not repartition.")
+
+
+def connection(port):
+    # Linux assigns a fresh device number on reconnect, even on the same port.
+    return (USB / port / "devnum").read_text().strip()
+
+
+def mark(record, message):
+    with (record / "status").open("a") as log:
+        print(time.strftime("%FT%T%z"), message, file=log)
+        log.flush()
+        os.fsync(log.fileno())
+
+
+def wait_for(probe, message, seconds=180):
+    print(message, flush=True)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        result = probe()
+        if result:
+            return result
+        time.sleep(1)
+    raise Stop("Timed out waiting for the expected USB mode.")
+
+
+def confirm(message):
+    print(message)
+    require(input("Type ERASE SM-A260F to proceed: ").strip() == "ERASE SM-A260F", "Cancelled.")
+
+
+def install_boot(port, boot, record):
+    require(not download_ports(), "Disconnect other Download Mode devices.")
+    device = connection(port)
+    confirm("This replaces BOOT and erases USERDATA. Confirm your backup, stock recovery files "
+            "and the unlocked SM-A260F. Keep this phone on the same USB port.")
+    require(port_name(run("adb", "-d", "get-devpath").strip()) == port and
+            device == connection(port), "Android USB device changed.")
+    run("adb", "-d", "reboot", "download")
+    expected = [(port, "685d")]
+    require(wait_for(download_ports, "Waiting for Samsung Download Mode...") == expected,
+            "Wrong port, unexpected USB product or multiple Download Mode devices.")
+    time.sleep(2)
+    require(download_ports() == expected, "Download Mode device changed.")
+    pit = record / "device.pit"
+    print("Saving the device PIT and checking its layout...", flush=True)
+    run("heimdall", "download-pit", "--output", pit, "--no-reboot", timeout=200)
+    validate_pit(pit.read_bytes())
+    device = connection(port)
+    mark(record, "Verified PIT " + digest(pit))
+    print("PIT verified. Hold Volume Down during the reboot. Release when the U-Boot menu appears.")
+    input("Check Download Mode says SM-A260F and permits custom binaries. Press Enter to write BOOT, or Ctrl+C to stop. ")
+    require(download_ports() == expected and device == connection(port), "Download Mode device changed.")
+    print("Writing BOOT only. Leave the cable connected.", flush=True)
+    # No host timeout or automatic retry on a partition write.
+    mark(record, "BOOT write started. Outcome unknown until acknowledged.")
+    out = run("heimdall", "flash", "--resume", "--BOOT", boot, timeout=None)
+    require("BOOT upload successful" in out and "Rebooting device" in out,
+            "No complete Heimdall BOOT acknowledgement.")
+    mark(record, "BOOT acknowledged.")
+    print("BOOT acknowledged. Choose Enter Fastboot Mode with Volume and Power.")
+
+
+def fastboot_port():
+    listing = run("fastboot", "devices", "-l")
+    # Ubuntu fastboot can put U-Boot's USB path on a continuation line.
+    listing = re.sub(r"(?m)([ \t]Android Fastboot)\r?\n[ \t]+(?=usb:)", r"\1 ", listing)
+    lines = [l for l in listing.splitlines() if l.strip()]
+    if not lines:
+        return None
+    require(len(lines) == 1, "Connect just one Fastboot device.")
+    fields = lines[0].split()
+    require(len(fields) >= 3 and "permissions" not in lines[0].lower(),
+            "Fastboot USB path unavailable. Check permissions and platform-tools.")
+    return port_name(fields[-1])
+
+
+def identify(fb):
+    for key, expected in VARS.items():
+        text = fb("getvar", key)
+        found = re.findall(r"(?m)^" + re.escape(key) + r":\s*([^\r\n]+)", text)
+        require(len(found) == 1, f"Missing or ambiguous Fastboot {key}.")
+        value = found[0].strip()
+        if isinstance(expected, int):
+            require(re.fullmatch(r"(?:0[xX][\da-fA-F]+|\d+)", value), f"Invalid {key}.")
+            value = int(value, 16 if value.lower().startswith("0x") else 10)
+        require(value == expected, f"Fastboot {key} mismatch.")
+    print("Verified U-Boot, product, platform, USB buffer and all three partition sizes.")
+
+
+def check_writes(text):
+    sent = re.findall(r"Sending sparse 'userdata'\s+(\d+)/(\d+)\s+\((\d+) KB\)\s+OKAY", text)
+    writes = re.findall(r"Writing 'userdata'\s+OKAY", text)
+    require(sent and len(sent) == len(writes) and "Finished." in text and "FAILED" not in text and
+            all(int(i) == pos and int(n) == len(sent) and 0 < int(kb) <= CHUNK // 1024
+                for pos, (i, n, kb) in enumerate(sent, 1)),
+            "Incomplete Fastboot write acknowledgements. Leave the phone in Fastboot.")
+    return len(writes)
+
+
+def install_linux(port, image, record):
+    actual = wait_for(fastboot_port, "Waiting for U-Boot Fastboot Mode...")
+    require(port is None or actual == port, "Fastboot appeared on a different USB port.")
+    device = connection(actual)
+
+    def fb(*args, timeout=25):
+        require(connection(actual) == device, "Fastboot device reconnected. Check the target again.")
+        return run("fastboot", "-s", "usb:" + actual, *args, timeout=timeout)
+
+    identify(fb)
+    if port is None:
+        confirm("Confirm this is the SM-A260F with the project's U-Boot installed. "
+                "All existing USERDATA will be erased. BOOT stays unchanged.")
+    sample = image.parent / "ram-test.bin"
+    rounds = (image.stat().st_size + CHUNK - 1) // CHUNK + 2
+    with image.open("rb") as src:
+        for i in range(rounds):
+            data = src.read(CHUNK)
+            if len(data) < CHUNK:
+                src.seek(0)
+                data += src.read(CHUNK - len(data))
+            sample.write_bytes(data)
+            print(f"RAM-only USB test {i+1}/{rounds}", flush=True)
+            reply = fb("stage", sample)
+            require("OKAY" in reply and "Finished." in reply, "USB RAM transfer not acknowledged.")
+    require(fastboot_port() == actual, "Fastboot device changed.")
+    identify(fb)
+    print("Writing USERDATA in 16 MiB chunks. The last write can take several minutes. "
+          "Keep power and USB connected.", flush=True)
+    mark(record, "USERDATA write started. Outcome unknown until acknowledged.")
+    out = fb("-S", "16M", "flash", "userdata", image, timeout=None)
+    count = check_writes(out)
+    print(f"All {count} writes acknowledged. Rebooting...", flush=True)
+    mark(record, f"USERDATA acknowledged ({count} chunks). Reboot pending.")
+    require("OKAY" in fb("reboot"), "Reboot not acknowledged. Check the phone.")
+    mark(record, "Reboot acknowledged.")
+    print("Watch for the setup hotspot. Join it with the password on the phone, then open "
+          "https://10.42.0.1/ and compare the fingerprint. See generic/README.md.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="offline image and tool check (default)")
+    modes.add_argument("--probe", action="store_true", help="also inspect one Android phone, no writes or reboot")
+    modes.add_argument("--install", action="store_true", help="install BOOT and USERDATA from unlocked Android")
+    modes.add_argument("--fastboot", action="store_true", help="replace USERDATA only from existing U-Boot Fastboot")
+    args = parser.parse_args()
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="a2-install-") as tmp:
+        boot, image = prepare(Path(tmp))
+        required = ["fastboot"] if args.fastboot else ["adb"] if args.probe else TOOLS
+        for name in required:
+            version = run(name, "--version" if name == "fastboot" else "version")
+            require(version.strip(), f"Cannot determine {name} version.")
+            print(f"{name}: {version.splitlines()[0]}")
+        if not (args.probe or args.install or args.fastboot):
+            print("Offline checks passed. No phone accessed.")
+            return
+        if args.probe:
+            android()
+            return
+        require(sys.stdin.isatty(), "Installation requires an interactive terminal.")
+        state = Path.home()/".local/state/mobile-linux"
+        state.mkdir(parents=True, exist_ok=True)
+        with (state/"install.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Stop("Another installation is running.") from None
+            record = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=state))
+            print("Private install record:", record)
+            mark(record, "USERDATA image " + digest(image))
+            port = None
+            if args.install:
+                mark(record, "BOOT image " + digest(boot))
+                port = android()
+                install_boot(port, boot, record)
+            install_linux(port, image, record)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, EOFError, OSError, struct.error, ValueError, KeyboardInterrupt) as exc:
+        print(f"Stopped. {exc or 'Interrupted or incomplete input.'}", file=sys.stderr)
+        print("If a write started, check the phone and stage record before taking further action. "
+              "No automatic retry.", file=sys.stderr)
+        sys.exit(1)

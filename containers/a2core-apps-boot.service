@@ -1,0 +1,12 @@
+[Unit]
+Description=Start the app user manager for an existing container store
+ConditionPathExists=/srv/.a2core-apps/store.ext4
+RequiresMountsFor=/srv
+After=systemd-logind.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl start user@1101.service
+
+[Install]
+WantedBy=multi-user.target

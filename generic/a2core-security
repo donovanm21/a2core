@@ -1,0 +1,120 @@
+#!/usr/bin/python3 -IB
+"""Local security report. Only the timer's --maintain mode renews LAN TLS."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess as sp
+import sys
+import time
+
+LIB = Path('/usr/local/lib/a2core-console')
+sys.path.insert(0, str(LIB))
+import firewall
+
+CONF = Path('/etc/a2core-console')
+PENDING = Path('/run/a2core-tls-reload')
+
+
+def output(*args):
+    return sp.check_output(args, text=True, stderr=sp.DEVNULL, timeout=35).strip()
+
+
+def ssh_policy():
+    lines = output('/usr/sbin/sshd.pam', '-T').lower().splitlines()
+    return all(x in lines for x in [
+        'permitrootlogin no', 'authenticationmethods publickey', 'allowusers operator',
+        'passwordauthentication no', 'kbdinteractiveauthentication no',
+        'addressfamily inet', 'disableforwarding yes'])
+
+
+def tls(ip, maintain):
+    if maintain:
+        sp.run([LIB/'network', '--renew'], check=True, timeout=50)
+    cert = CONF/'server.crt'
+    fingerprint = (CONF/'fingerprint').read_text().strip()
+    if (CONF/'server.key').stat().st_mode & 0o037:
+        return False
+    name = socket.gethostname() + '.local'
+    output('openssl', 'verify', '-trusted', cert, '-verify_ip', ip, cert)
+    output('openssl', 'x509', '-in', cert, '-noout', '-checkend', '1209600')
+    ctx = ssl.create_default_context(cafile=str(cert))
+    for attempt in range(6 if maintain else 1):
+        try:
+            with socket.create_connection((ip, 443), timeout=3) as sock:
+                with ctx.wrap_socket(sock, server_hostname=name) as conn:
+                    actual = hashlib.sha256(conn.getpeercert(True)).hexdigest().upper()
+                    if actual == fingerprint:
+                        if maintain:
+                            PENDING.unlink(missing_ok=True)
+                        print(output('openssl', 'x509', '-in', cert, '-noout', '-enddate'))
+                        return True
+        except OSError:
+            pass
+        time.sleep(1)
+    return False
+
+
+def listeners():
+    rows = output('ss', '-H', '-lntu').splitlines()
+    ports = set()
+    for line in rows:
+        proto, _, _, _, local = line.split()[:5]
+        host, port = local.rsplit(':', 1)
+        if host.split('%')[0] not in ('127.0.0.53', '127.0.0.54', '127.0.0.1', '[::1]'):
+            ports.add((proto, port))
+    print('Listening ports:', ', '.join('/'.join(item) for item in sorted(ports)) or 'none')
+    return not any(port == '5355' for _, port in ports)
+
+
+def main():
+    if os.geteuid() or sys.argv[1:] not in ([], ['--maintain']):
+        raise SystemExit('Usage: doas a2core-security [--maintain]')
+    maintain = bool(sys.argv[1:])
+    os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
+    mode, addr = firewall.profile()
+    print('Network mode:', mode)
+    failures = []
+    results = {}
+
+    def check(label, fn):
+        try:
+            ok = fn()
+        except (OSError, ValueError, sp.SubprocessError):
+            ok = False
+        print(('PASS' if ok else 'FAIL'), label, flush=True)
+        results[label] = bool(ok)
+        if not ok:
+            failures.append(label)
+
+    check('Firewall matches current profile', lambda: output(
+        '/usr/bin/python3', '-B', LIB/'firewall.py', 'verify') == 'Firewall verify: ' + mode)
+    check('No LLMNR listener', listeners)
+    check('Operator key-only SSH policy', ssh_policy)
+    if mode == 'lan':
+        check('SSH running', lambda: output('systemctl', 'is-active', 'sshd') == 'active')
+        check('LAN HTTPS identity, served fingerprint and expiry', lambda: tls(str(addr.ip), maintain))
+    elif mode == 'setup':
+        check('LAN services stopped for setup', lambda: all(
+            sp.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 3
+            for unit in ('sshd', 'a2core-console')))
+    else:
+        print('LAN certificate check deferred until Wi-Fi connects.')
+    release = os.uname().release
+    print('Kernel:', release)
+    if release.startswith('6.15.'):
+        print('WARN Linux 6.15 is upstream EOL. Review kernel patches separately.')
+    print('Review package versions on the build laptop with scripts/check-updates.')
+    if mode == 'lan':
+        target = Path('/run/a2core-checks.json')
+        tmp = target.with_suffix('.'+str(os.getpid()))
+        tmp.write_text(json.dumps(dict(time=int(time.time()), checks=results)))
+        tmp.chmod(0o644)
+        tmp.replace(target)
+    return int(bool(failures))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

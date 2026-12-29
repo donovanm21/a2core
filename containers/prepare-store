@@ -1,0 +1,56 @@
+#!/usr/bin/python3 -IB
+"""Create only a new, private app store. Never format an existing file."""
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+
+SIZE = 512 * 1024**2
+RESERVE = 768 * 1024**2
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def prepare(parent):
+    directory = parent / '.a2core-apps'
+    directory.mkdir(mode=0o700, exist_ok=True)
+    st = directory.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and st.st_mode & 0o077 == 0,
+            'Unsafe app storage directory')
+    target = directory / 'store.ext4'
+    if os.path.lexists(target):
+        st = target.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1 and
+                st.st_size == SIZE and st.st_mode & 0o077 == 0, 'Invalid app store')
+        return
+
+    fs = os.statvfs(directory)
+    require(fs.f_bavail * fs.f_frsize >= SIZE + RESERVE, 'Insufficient space for apps and updates')
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        seed = Path(work) / 'seed'
+        seed.mkdir()
+        seed.chmod(0o755)
+        home = seed / 'home'
+        home.mkdir(mode=0o700)
+        os.chown(home, 1101, 1101)
+        image = Path(work) / 'new.ext4'
+        with image.open('xb') as out:
+            os.posix_fallocate(out.fileno(), 0, SIZE)
+            subprocess.run(['/usr/sbin/mkfs.ext4','-q','-F','-m','1','-E','nodiscard',
+                            '-d',seed,'-L','a2apps',image],check=True)
+            os.fsync(out.fileno())
+        os.link(image, target)
+        image.unlink()
+    os.sync()
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    if Path('/etc/a2core-release').exists():
+        require(os.path.ismount('/state') and os.stat('/srv').st_dev == os.stat('/state').st_dev,
+                'Shared state unavailable')
+    prepare(Path('/srv'))

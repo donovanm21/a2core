@@ -1,0 +1,12 @@
+[Unit]
+Description=Rootless Podman storage
+DefaultDependencies=no
+Requires=a2core-apps-prepare.service
+After=local-fs.target a2core-apps-prepare.service
+Before=umount.target
+Conflicts=umount.target
+[Mount]
+What=/srv/.a2core-apps/store.ext4
+Where=/var/lib/a2apps
+Type=ext4
+Options=loop,nosuid,nodev,noatime
