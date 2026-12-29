@@ -7,7 +7,7 @@ import subprocess as sp
 import tempfile
 import time
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 pull = runpy.run_path(str(ROOT/'updates/a2core-pull'))
@@ -75,20 +75,20 @@ class PullTests(TestCase):
         self.assertFalse(list(self.feed.glob('incoming-*')))
 
     def test_check_and_stage_no_reboot(self):
-        pull['pull']('check', None)
+        pull['pull']('check', None, 'private')
         self.assertEqual(self.state['latest'], 2)
         self.assertEqual(self.commands, [])
-        pull['pull']('stage', 2)
+        pull['pull']('stage', 2, 'private', self.state['manifest'])
         self.assertEqual(self.state['phase'], 'staged')
         self.assertEqual(self.commands, ['install'])
 
     def test_reboot_requires_successful_install(self):
         self.fail = True
-        pull['worker']('upgrade', 2)
+        pull['worker']('upgrade', 2, 'private', api['digest'](self.bundle/'manifest.json'))
         self.assertEqual(self.state['phase'], 'error')
         self.assertEqual(self.commands, ['install'])
         self.fail = False
-        pull['pull']('upgrade', 2)
+        pull['pull']('upgrade', 2, 'private', api['digest'](self.bundle/'manifest.json'))
         self.assertEqual(self.commands, ['install','install','--no-block'])
 
     def test_untrusted_feed(self):
@@ -100,14 +100,14 @@ class PullTests(TestCase):
     def test_bad_signature(self):
         (self.bundle/'manifest.sig').write_bytes(b'bad')
         with self.assertRaises(sp.CalledProcessError):
-            pull['pull']('upgrade', 2)
+            pull['pull']('upgrade', 2, 'private', api['digest'](self.bundle/'manifest.json'))
         self.assertFalse(self.commands)
 
     def test_changed_and_stale_versions(self):
         for offered, expected in [(3,2),(1,1)]:
             self.sign(offered)
             with self.assertRaisesRegex(ValueError, 'changed'):
-                pull['pull']('upgrade', expected)
+                pull['pull']('upgrade', expected, 'private', api['digest'](self.bundle/'manifest.json'))
         self.assertFalse(self.commands)
 
     def test_response_limits_and_no_directory_access(self):
@@ -118,7 +118,8 @@ class PullTests(TestCase):
     def test_allowlist_and_conflict(self):
         dispatch = pull['dispatch']
         for bad in ([], {}, {'action':'reboot'}, {'action':'stage','version':True},
-                    {'action':'check','url':'https://example.com'}):
+                    {'action':'check','url':'https://example.com'},
+                    {'action':'check','source':'other'}, {'action':'status','version':3}):
             with self.assertRaises(ValueError):
                 dispatch(bad)
         self.assertEqual(dispatch({'action':'upgrade','version':2})[0], 409)
@@ -126,3 +127,69 @@ class PullTests(TestCase):
         self.assertEqual(dispatch({'action':'check'})[0], 409)
         self.assertEqual(dispatch({'action':'stage','version':2})[0], 409)
         self.assertEqual(dispatch({'action':'status'})[1]['phase'], 'downloading')
+
+    def test_github_default_without_private_feed(self):
+        with tempfile.TemporaryDirectory() as empty, patch.dict(self.globals, FEED=Path(empty)), \
+                patch('threading.Thread') as thread:
+            code, data = pull['dispatch']({'action':'check'})
+            self.assertEqual((code, data['source'], data['private']), (200, 'github', False))
+            self.assertEqual(thread.call_args.kwargs['args'], ('check', None, 'github', None))
+            self.state.update(phase='ready', latest=2)
+            code, _ = pull['dispatch']({'action':'check','source':'private'})
+            self.assertEqual(code, 409)
+        self.assertEqual(pull['dispatch']({'action':'stage','source':'private','version':2})[0],409)
+
+    def test_recheck_same_version_changed_manifest(self):
+        pull['pull']('check', None, 'private')
+        (self.bundle/'board.dtb').write_bytes(b'changed')
+        try:
+            self.sign(2)
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                pull['pull']('upgrade', 2, 'private', self.state['manifest'])
+        finally:
+            (self.bundle/'board.dtb').write_bytes(b'board.dtb')
+        self.assertFalse(self.commands)
+
+    def redirect(self, location, status=302):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.status = status
+        response.getheader.return_value = location
+        return response
+
+    def test_github_tag_locked_to_project_and_version(self):
+        server = ('github.com',443,ssl.create_default_context())
+        base = 'https://github.com/donovanm21/a2core/releases/tag/'
+        with patch.dict(self.globals, request=MagicMock()) as g:
+            request = g['request']
+            for tag in ['v0','v2.1','v02','v2?url=x','v1000000000','v2/other']:
+                request.return_value = self.redirect(base+tag)
+                with self.assertRaises(ValueError):
+                    pull['github_version'](server,1)
+            request.return_value = self.redirect(base.replace('a2core','other')+'v2')
+            with self.assertRaises(ValueError):
+                pull['github_version'](server,1)
+            request.return_value = self.redirect(base+'v2')
+            self.assertEqual(pull['github_version'](server,1),2)
+            request.assert_called_with(server, '/donovanm21/a2core/releases/latest',1)
+
+    def test_github_rejects_redirects_outside_asset_host(self):
+        allowed = 'release-assets.githubusercontent.com'
+        path = '/github-production-release-asset/123/test'
+        for location in ('http://'+allowed+path, 'https://'+allowed+'.example.org'+path,
+                         'https://'+allowed+'@example.org'+path, 'https://'+allowed+':8443'+path,
+                         'https://'+allowed+'/elsewhere', '//'+allowed+path, 'file:///etc/passwd'):
+            request = MagicMock(return_value=self.redirect(location))
+            with patch.dict(self.globals, request=request), self.assertRaises(ValueError):
+                pull['fetch'](('github.com',443,None),self.feed,'manifest.json',8192,1,tag=2)
+            self.assertEqual(request.call_count,1)
+
+    def test_github_tag_must_equal_signed_manifest(self):
+        # Supply real signed bytes through the loopback fixture under the wrong tag.
+        def local(server, folder, name, limit, deadline, *, tag):
+            self.assertEqual(tag,3)
+            return pull['fetch'](pull['endpoint'](),folder,name,limit,deadline)
+        with patch.dict(self.globals, github_version=lambda *args:3, fetch=local), \
+                self.assertRaisesRegex(ValueError,'differs'):
+            pull['pull']('check',None,'github')
+        self.assertFalse(self.commands)

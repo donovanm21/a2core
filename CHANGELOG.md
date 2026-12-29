@@ -2,8 +2,12 @@
 
 [GitHub Releases](https://github.com/donovanm21/a2core/releases) · [Release procedure](RELEASES.md)
 
-## Unreleased
+## Release 11
 
+- Maintenance checks GitHub Releases directly on A/B phones. Download stages
+  the verified update. Download + upgrade also reboots after readback.
+- Configured private feeds remain selectable. The client rejects changed
+  offers, unexpected asset redirects and mismatched signed versions.
 - Added the offline [illustrated guide](docs/index.html), build instructions,
   hardware diagnostics and contributor documentation.
 - Added a host command to verify numbered GitHub release downloads before

@@ -8,6 +8,12 @@ containing the signed update files. Earlier builds are listed in the
 
 ## Use a published release
 
+On A/B release 11 or later, open **Maintenance → System updates**. The phone
+[checks GitHub directly](MAINTENANCE.md#github-releases) and verifies the
+signed manifest with its installed key. No laptop or GitHub token is needed.
+
+### Optional laptop mirror and bootstrap for older installations
+
 Choose the integer version from a published image tag. The examples below
 use 11 for illustration. Verify that the release exists before running them.
 Use a trusted public key from the original build or a previously verified
@@ -23,8 +29,8 @@ Use the actual laptop and phone addresses. The first command needs Python
 payload hashes and expanded root before making a new directory available.
 It leaves existing downloads alone. The second command serves only the
 verified bundle. Follow [phone feed setup](MAINTENANCE.md#private-https-feed)
-for the local TLS certificate and URL. The phone still uses its configured
-HTTPS origin and verifies the signed update independently.
+for the local TLS certificate and URL. Select **Private HTTPS feed** on
+release 11 or later. Releases 8 through 10 use that feed automatically.
 
 ## Tagging convention
 
@@ -59,5 +65,7 @@ passed verification.
    Keep the six names unchanged. Include any reviewed installer and checksum
    as separate assets. Never attach a private image, recovery files or keys.
 4. Review the draft, version, release notes, asset names and digests before
-   publishing. Verify the published copy using the download check above.
-   Promote it to the private feed only after verification succeeds.
+   publishing. Mark the numbered image release as **Latest** when ready for
+   direct checks. Keep source-only fixes and prereleases off that channel.
+   Verify the published copy using the download check above. Only then
+   promote it to any private mirrors.

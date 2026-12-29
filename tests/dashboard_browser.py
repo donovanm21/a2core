@@ -106,6 +106,16 @@ def check_pull(page, action):
     page.set_default_timeout(190000)
     page.get_by_role('link',name='Maintenance').click()
     page.wait_for_function("document.getElementById('updateTitle').textContent.includes('Release 2 available')")
+    if page.locator('#updateSource').count():  # Older bootstrap consoles only support the private feed.
+        source = page.locator('#updateSource')
+        assert source.input_value() == 'github'
+        assert page.locator('#releaseLink').get_attribute('href') == 'https://github.com/donovanm21/a2core/releases/tag/v2'
+        for choice in ('private', 'github'):
+            source.select_option(choice)
+            page.wait_for_function("""s => document.getElementById('updateSource').value === s &&
+                !document.getElementById('checkFeed').disabled &&
+                document.getElementById('updateTitle').textContent.includes('Release 2 available')""",arg=choice)
+            assert page.locator('#releaseLink').is_visible() == (choice == 'github')
     for width in (1280,390,320):
         page.set_viewport_size({'width':width,'height':850})
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -116,4 +126,4 @@ def check_pull(page, action):
     page.wait_for_function("document.getElementById('updateTitle').textContent.includes('Downloading release')")
     if action == 'stage':
         page.wait_for_function("document.getElementById('updateTitle').textContent.includes('staged in slot B')",timeout=360000)
-    print('Browser requested '+action+' from the private feed.', flush=True)
+    print('Browser requested '+action+' from the isolated release server.', flush=True)

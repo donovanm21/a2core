@@ -1,10 +1,12 @@
 #!/usr/bin/python3 -IB
 """Small socket-activated HTTPS client for the enrolled Maintenance page."""
+from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import socket
@@ -21,8 +23,10 @@ api = runpy.run_path(str(UPDATE))
 FEED = api['STATE']/'updates'
 MIB = api['MIB']
 lock = threading.Lock()
-state = dict(phase='idle', latest=None, received=0, error=None)
+state = dict(phase='idle', source='github', latest=None, received=0, error=None)
 ACTIONS = ('stage', 'upgrade')
+RELEASES = '/donovanm21/a2core/releases'
+ASSET_HOST = 'release-assets.githubusercontent.com'
 
 
 def report(**changes):
@@ -39,12 +43,49 @@ def endpoint():
     return url.hostname, url.port or 443, ctx
 
 
-def fetch(server, folder, name, limit, deadline, received=0):
+@contextmanager
+def request(server, path, deadline):
     host, port, context = server
-    client = http.client.HTTPSConnection(host, port, timeout=25, context=context)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    client = http.client.HTTPSConnection(host, port, timeout=min(45, remaining), context=context)
     try:
-        client.request('GET', '/'+name, headers={'Accept-Encoding':'identity'})
-        reply = client.getresponse()
+        client.request('GET', path, headers={'Accept-Encoding':'identity', 'User-Agent':'a2core-updater'})
+        with client.getresponse() as reply:
+            yield reply
+    finally:
+        client.close()
+
+
+def redirect(reply):
+    if reply.status != 302:
+        raise ValueError('Expected release redirect')
+    return reply.getheader('Location', '')
+
+
+def github_version(server, deadline):
+    # Resolve latest once, then use the same numeric tag for all six files.
+    with request(server, RELEASES+'/latest', deadline) as reply:
+        match = re.fullmatch(r'https://github\.com'+RELEASES+r'/tag/v([1-9][0-9]{0,8})',
+                             redirect(reply))
+        if not match:
+            raise ValueError('Expected a numbered GitHub release')
+        return int(match[1])
+
+
+def fetch(server, folder, name, limit, deadline, received=0, *, tag=None):
+    path = '/'+name
+    if tag is not None:
+        with request(server, f'{RELEASES}/download/v{tag}/{name}', deadline) as reply:
+            url = urlsplit(redirect(reply))
+        # Never forward credentials, follow arbitrary hosts or log signed URLs.
+        if (url.scheme != 'https' or url.netloc != ASSET_HOST or url.fragment
+                or not url.path.startswith('/github-production-release-asset/')):
+            raise ValueError('Unexpected asset redirect')
+        server = ASSET_HOST, 443, server[2]
+        path = url.path + ('?'+url.query if url.query else '')
+    with request(server, path, deadline) as reply:
         if (reply.status != 200 or reply.chunked or reply.getheader('Content-Encoding')
                 or not reply.length or not 0 < reply.length <= limit):
             raise ValueError('Invalid response for '+name)
@@ -63,23 +104,30 @@ def fetch(server, folder, name, limit, deadline, received=0):
                 if name in api['FILES']:
                     report(received=received)
         return received
-    finally:
-        client.close()
 
 
-def pull(action, version):
+def pull(action, version, source, expected=None):
     target = api['read']('/etc/a2core-target')
-    server = endpoint()
     deadline = time.monotonic() + 1800
+    if source == 'github':
+        server = 'github.com', 443, ssl.create_default_context()
+        tag = github_version(server, deadline)
+    else:
+        server, tag = endpoint(), None
     with tempfile.TemporaryDirectory(dir=FEED, prefix='incoming-') as tmp:
         folder = Path(tmp)
-        fetch(server, folder, 'manifest.json', 8192, deadline)
-        fetch(server, folder, 'manifest.sig', 128, deadline)
+        fetch(server, folder, 'manifest.json', 8192, deadline, tag=tag)
+        fetch(server, folder, 'manifest.sig', 128, deadline, tag=tag)
         manifest = api['signed_manifest'](folder, api['PUB'], target)
         latest = manifest['version']
+        if tag is not None and latest != tag:
+            raise ValueError('Signed version differs from GitHub tag')
+        digest = api['digest'](folder/'manifest.json')
         if action == 'check':
-            report(phase='ready', latest=latest)
+            report(phase='ready', latest=latest, manifest=digest)
             return
+        if digest != expected:
+            raise ValueError('Release changed')
         if latest != version or latest <= max(int(api['read'](api['META'])),
                                               int(api['read'](api['STATE']/'highest'))):
             raise ValueError('Release changed')
@@ -88,7 +136,7 @@ def pull(action, version):
         total = 0
         for name in api['FILES']:
             limit = api['ROOT_SIZE'] if name == 'root.gz' else 48*MIB
-            total = fetch(server, folder, name, limit, deadline, total)
+            total = fetch(server, folder, name, limit, deadline, total, tag=tag)
         report(phase='staging')
         # The CLI holds the update lock and repeats signature, power, anti-replay,
         # slot and checksum checks. It returns only after readback and unmount.
@@ -100,13 +148,15 @@ def pull(action, version):
         report(phase='staged')
 
 
-def worker(action, version):
+def worker(action, version, source, expected):
     try:
-        pull(action, version)
+        pull(action, version, source, expected)
     except Exception as exc:
-        print('Pull failed:', exc, flush=True)
+        print('Pull failed:', source, state['phase'], type(exc).__name__, flush=True)
         if isinstance(exc, ssl.SSLCertVerificationError):
             message = 'Check the feed certificate and the phone clock.'
+        elif isinstance(exc, OSError) and source == 'github':
+            message = 'Check internet access, the phone clock and available storage.'
         elif isinstance(exc, OSError):
             message = 'Check the feed address, network and available storage.'
         elif isinstance(exc, ValueError) and str(exc).startswith(('Connect power', 'Insufficient free space')):
@@ -115,6 +165,8 @@ def worker(action, version):
             message = 'Update staged. Reboot manually to start the trial.'
         elif state['phase'] == 'staging':
             message = 'Staging failed. Check power, free space and the update journal.'
+        elif source == 'github':
+            message = 'Could not verify the latest GitHub release. Check for updates again.'
         else:
             message = 'Could not verify this release. Check the feed and try again.'
         report(phase='error', latest=None, error=message)
@@ -124,22 +176,30 @@ def dispatch(request):
     if not isinstance(request, dict):
         raise ValueError
     action, version = request.get('action'), request.get('version')
+    source = request.get('source', 'github')
+    if source not in ('github', 'private'):
+        raise ValueError
+    fields = set(request) - {'source'}
     if action in ACTIONS:
-        if set(request) != {'action','version'} or type(version) is not int:
+        if fields != {'action','version'} or type(version) is not int:
             raise ValueError
-    elif action not in ('status','check') or set(request) != {'action'}:
+    elif action not in ('status','check') or fields != {'action'}:
         raise ValueError
     with lock:
-        if not (FEED/'url').is_file():
-            return 200, dict(phase='unconfigured')
+        private = (FEED/'url').is_file() and (FEED/'ca.pem').is_file()
         if action != 'status':
             if state['phase'] in ('checking','downloading','staging','rebooting'):
-                return 409, state.copy()
-            if action in ACTIONS and (state['phase'] != 'ready' or version != state['latest']):
-                return 409, dict(phase='error', error='Check for releases again.')
-            state.update(phase='checking', received=0, error=None, latest=version)
-            threading.Thread(target=worker, args=(action, version)).start()
-        return 200, state.copy()
+                return 409, dict(state, private=private)
+            if source == 'private' and not private:
+                return 409, dict(phase='error', error='Private feed is not configured.')
+            if action in ACTIONS and (state['phase'] != 'ready' or source != state['source']
+                                      or version != state['latest']):
+                return 409, dict(phase='error', source=source, private=private,
+                                 error='Check for releases again.')
+            expected = state.pop('manifest', None)
+            state.update(phase='checking', source=source, received=0, error=None, latest=version)
+            threading.Thread(target=worker, args=(action, version, source, expected)).start()
+        return 200, dict(state, private=private)
 
 
 class Handler(BaseHTTPRequestHandler):

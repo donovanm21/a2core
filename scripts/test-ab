@@ -9,6 +9,7 @@ cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
 lab=$(mktemp -d "$cache/ab-test.XXXXXXXX")
 echo "Disposable workspace $lab"
 cleanup() {
+    if [[ -n ${fixture_pid:-} ]]; then kill "$fixture_pid" 2>/dev/null || :; wait "$fixture_pid" || :; fi
     if [[ -n ${feed_pid:-} ]]; then kill "$feed_pid" 2>/dev/null || :; wait "$feed_pid" || :; fi
     if [[ -n ${pid:-} ]]; then
         kill "$pid" 2>/dev/null || :
@@ -45,6 +46,8 @@ if [[ $mode == --pull ]]; then
     cpu=max
     command -v socat >/dev/null
     feed_port=$((port+1000))
+    fixture_port=$((port+1500))
+    forward+=",guestfwd=tcp:10.0.2.101:443-cmd:socat STDIO TCP:127.0.0.1:$fixture_port"
     forward+=",guestfwd=tcp:10.0.2.100:$feed_port-cmd:socat STDIO TCP:127.0.0.1:$feed_port"
 fi
 vm=("$cache/a2-build/test-tools/usr/bin/qemu-system-aarch64" -cpu "$cpu" -smp 2 -m 896
@@ -63,6 +66,8 @@ A2CORE_KERNEL="$from_kernel" "$from_tree/scripts/build-ab" --test-dir "$lab" "${
 if [[ $mode == --pull ]]; then
     "$root/scripts/serve-updates" release-2 --config "$lab/feed" --advertise 10.0.2.100 --port "$feed_port" >feed.log 2>&1 &
     feed_pid=$!
+    python3 "$root/tests/github_feed.py" "$fixture_port" >github.log 2>&1 &
+    fixture_pid=$!
 fi
 truncate -s 8G emmc
 sgdisk -o -n 10:2048:+32M -c 10:BOOT -n 26:4194304:+5544M -c 26:USERDATA emmc
@@ -122,7 +127,10 @@ if [[ $mode == --containers ]]; then
 fi
 guest 'doas -n a2core-update status; echo persistent > ~/marker; echo srv-data | doas -n tee /srv/marker; doas -n ln -sf /usr/share/zoneinfo/Asia/Tokyo /state/identity/localtime'
 if [[ $mode == --pull ]]; then
-    kill -0 "$feed_pid"
+    kill -0 "$feed_pid" "$fixture_pid"
+    # Limit the test CA and name overrides to this disposable first boot.
+    echo '10.0.2.101 github.com release-assets.githubusercontent.com' | guest 'doas -n tee -a /etc/hosts >/dev/null'
+    guest 'doas -n tee -a /etc/ssl/certs/ca-certificates.crt >/dev/null' < fixture.crt
     guest 'doas -n mkdir -p -m 700 /state/updates'
     for name in url ca.pem; do
         guest "doas -n tee /state/updates/$name >/dev/null" < "feed/10.0.2.100/$name"
@@ -135,7 +143,7 @@ if [[ $mode == --pull ]]; then
     chmod 700 vm
     { declare -f guest identity; echo port="$port"; } > identity.sh
     if ! python3 "$root/tests/check_generic.py"; then
-        tail -15 feed.log
+        tail -n 15 feed.log github.log
         guest 'doas -n journalctl -b -u a2core-pull.service -n 18 --no-pager'
         exit 1
     fi

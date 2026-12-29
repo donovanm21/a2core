@@ -233,17 +233,56 @@ installs and edits under /etc, are per-slot. Rollback does not undo database
 writes, credential changes or schema migrations. Both versions must support
 the same state layout. Back up before changing it.
 
+## GitHub Releases
+
+Starting with A/B release 11, the enrolled console checks
+[GitHub Releases](https://github.com/donovanm21/a2core/releases) directly.
+The phone needs internet access and a correct clock. No GitHub token,
+laptop or private certificate is required. Opening Maintenance contacts
+GitHub from the phone, which exposes its public IP to the download hosts.
+The console sends no device credentials or inventory.
+
+The updater resolves the latest published release to a numeric `vN` tag,
+fetches its manifest and signature, and checks the installed Ed25519 key,
+device, layout and signed version. The release link opens the notes.
+The phone checks the offer again before downloading any payload. If it
+changed, check again and review the new offer. A download uses the same
+tag for all files and verifies the payloads before writing. The version
+ceiling still applies after rollback. A newer local build can be ahead of
+the latest public release.
+
+Open **Maintenance → System updates**. Opening the page checks the signed
+manifest. **Check for updates** repeats the check. Connect USB power and
+keep at least 30% battery. Both actions replace the inactive slot, including
+any older fallback there. Review the slot and version in the confirmation.
+
+* **Download** verifies and stages the release for the next boot. Current
+  sessions continue. When ready, reboot from the terminal.
+* **Download + upgrade** stages the same release and requests an immediate
+  reboot only after successful readback. Save work first.
+
+The server continues the job if the tab closes. Keep the selected source
+reachable until the transfer completes. The phone needs room for two compressed copies
+plus 64 MiB of headroom. For diagnostics use `doas a2core-update status`
+and `doas journalctl -b -u a2core-pull.service`. If a connection drops,
+check the slot entries before retrying. The same acceptance, rollback and
+version restrictions described above apply.
+
 ## Private HTTPS feed
 
-The first release containing this feature must be installed with the existing
-signed A/B installer. Release 7 cannot pull its own bootstrap update. The
-single-root image has no inactive slot. Enroll the web login before using
-Maintenance. No feed address, TLS private key or personal credentials are
-included in the reusable image.
+Releases 8 through 10 need this feed or a [manual signed update](#ab-releases-and-rollback)
+to get direct GitHub support. Release 7 needs a manual update. Single-root
+installations have no inactive slot. Enroll the web login before using
+Maintenance. No private feed settings are included in the reusable image.
 
-For a published release, follow the repository’s `RELEASES.md` to fetch and
-verify the signed assets from GitHub. The phone continues to use the local
-HTTPS server. On the laptop, select a reviewed signed release directory, the laptop's LAN
+On release 11 and later, if both configuration files are present, select
+**Private HTTPS feed** in System updates to check a local build. The choice
+lasts for the open page. Reloading starts with GitHub. A failed GitHub
+check never silently switches sources.
+
+To mirror a published release, follow the [release guide](RELEASES.md)
+to fetch and verify the signed assets. On the laptop, select a reviewed
+signed release directory, the laptop's LAN
 IPv4 address and the phone's current IPv4 address. With these example values
 the server permits only 192.168.1.42. Keep the process running during updates.
 
@@ -269,28 +308,11 @@ ssh PHONE 'doas -n tee /state/updates/ca.pem >/dev/null' < ca.pem
 ssh PHONE 'doas -n tee /state/updates/url >/dev/null' < url
 ```
 
-Open **Maintenance → System updates**. Opening the page checks the signed
-manifest. **Check for updates** repeats the check. Connect USB power and
-keep at least 30% battery. Both actions replace the inactive slot, including
-any older fallback there. Review the slot and version in the confirmation.
-
-* **Download** verifies and stages the release for the next boot. Current
-  sessions continue. When ready, reboot from the terminal.
-* **Download + upgrade** stages the same release and requests an immediate
-  reboot only after successful readback. Save work first.
-
-The server continues the job if the tab closes. Keep the laptop reachable
-until the transfer completes. The phone needs room for two compressed copies
-plus 64 MiB of headroom. For diagnostics use `doas a2core-update status`
-and `doas journalctl -b -u a2core-pull.service`. If a connection drops,
-check the slot entries before retrying. The same acceptance, rollback and
-version restrictions described above apply.
-
 For isolated tests use `scripts/test-ab --pull` and
 `A2CORE_PULL_ACTION=upgrade scripts/test-ab --pull`. These require socat,
 the console browser test dependencies and `A2CORE_TEST_BROWSER`. Each test
-uses a disposable signing key and a loopback HTTPS feed forwarded only into
-its VM.
+uses a disposable signing key, a private feed and a GitHub redirect fixture
+on loopback. Only the isolated guest receives the test CA and host mappings.
 
 For a cross-kernel test, copy the release 8 generic image directory before
 building the release 9 root. Use the saved directory for the initial boot and

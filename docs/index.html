@@ -189,10 +189,10 @@
       </div>
       <div id="updates">
         <h2>Updates and rollback</h2>
-        <p>Signed updates require the experimental A/B image and a configured HTTPS feed. Back up shared data, connect USB power and keep at least 30% charge.</p>
+        <p>On A/B release 11 or later, Maintenance checks GitHub directly. Releases 8 through 10 use the private HTTPS feed. Back up shared data, connect USB power and keep at least 30% charge.</p>
         <p>Open <strong>Maintenance → System updates</strong>. Check the release and destination. Both options replace the inactive slot. <strong>Download</strong> stages the next boot. <strong>Download + upgrade</strong> also reboots immediately after staging.</p>
         <p>Run <code>doas a2core-update status</code> after reboot. If two boots go unconfirmed, the next boot selects the previous accepted slot. A hang may require manual power cycling.</p>
-        <p><a href="../MAINTENANCE.md">Feed setup and manual rollback</a></p>
+        <p><a href="../MAINTENANCE.md">Update sources and manual rollback</a></p>
       </div>
     </section>
   </main>

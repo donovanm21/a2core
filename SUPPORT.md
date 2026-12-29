@@ -9,7 +9,7 @@
 | Web login repeats after enrollment | Start a new private browser session and sign in with the new credentials. Check the fingerprint again if the certificate changed. |
 | SSH says “Permission denied” | Add your public key for `operator` in the [enrolled terminal](generic/README.md#web-console). The display checks the SSH listener only. |
 | Charge falls while plugged in | Look for **Paused**. Review [charge limits](generic/README.md#charge-limit) if it continues falling below 80% on release 10. |
-| No update is offered | Check the A/B layout, configured feed, clock and version in [Maintenance](MAINTENANCE.md#private-https-feed). |
+| No update is offered | Check the A/B layout, internet access, phone clock and highest staged version in [Maintenance](MAINTENANCE.md#github-releases). For releases 8–10 check the private feed. |
 
 For a reproducible problem, [open an issue](https://github.com/donovanm21/a2core/issues)
 with the model, version, image type, last successful step, expected result

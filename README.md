@@ -57,16 +57,17 @@ seconds to request an orderly shutdown. See [display controls](BUILD.md#phone-st
 
 [GitHub Releases](https://github.com/donovanm21/a2core/releases) is the
 source for new signed releases. The [release guide](RELEASES.md) covers
-verifying a download and offering it to the phone.
+verifying downloads and using the optional private feed.
 
 - **Power.** On the verified charger, release 10 pauses at 98% and can resume
   below 80%. The battery supplies the phone during the pause, even on USB.
   See [charging and alerts](generic/README.md#charge-limit) and the
   [fuel gauge investigation](kernel/gauge/README.md).
-- **Updates.** Release 10 uses Linux 6.18.71 LTS. On A/B installs with a
-  [private HTTPS feed](MAINTENANCE.md#private-https-feed), use **Maintenance**
-  to stage a signed update or upgrade immediately. Back up shared data
-  before switching releases.
+- **Updates.** Starting with A/B release 11, open **Maintenance → System updates**
+  to [check GitHub directly](MAINTENANCE.md#github-releases). Stage the signed
+  release for the next boot or upgrade immediately. Back up shared data first.
+  Release 10 needs the [private feed](MAINTENANCE.md#private-https-feed)
+  or a manual signed update to reach release 11.
 - **Apps.** The [optional Podman profile](containers/README.md) adds
   rootless containers, logs, metrics and start-on-boot controls.
 - **Troubleshooting.** See [common problems](SUPPORT.md), [maintenance checks](MAINTENANCE.md)

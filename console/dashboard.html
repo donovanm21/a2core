@@ -152,6 +152,9 @@ main{padding-top:18px}.hero{padding:23px 20px}.hero h1{font-size:clamp(23px,5vw,
 #appNotice{margin-top:14px;color:var(--soft)}
 #updates .title,#updateActions{flex-wrap:wrap;gap:10px}
 #updates .title{margin-bottom:16px}
+#releaseSource{flex-wrap:wrap;font-size:13px;color:var(--soft);margin-bottom:15px}
+#releaseSource a{color:var(--aqua)}
+#releaseSource select{padding:6px 9px;color:var(--ink)}
 #updates p{margin:5px 0 0;color:var(--soft)}
 #updateActions{display:flex;margin-top:16px}
 #updates .error,#appNotice.error{color:var(--red)}
@@ -253,6 +256,13 @@ main{padding-top:18px}.hero{padding:23px 20px}.hero h1{font-size:clamp(23px,5vw,
 <article id="updates" hidden>
 <div class="title"><div class="inline" data-icon="drive"><h2>System updates</h2></div>
 <button class="action" id="checkFeed">Check for updates</button></div>
+<div class="inline" id="releaseSource">
+<span>Source</span>
+<select id="updateSource" aria-label="Update source" hidden>
+<option value="github">GitHub Releases</option><option value="private">Private HTTPS feed</option>
+</select>
+<a id="releaseLink" href="https://github.com/donovanm21/a2core/releases" target="_blank" rel="noopener noreferrer">donovanm21/a2core ↗</a>
+</div>
 <div role="status"><strong id="updateTitle"></strong><p id="updateDetail"></p></div>
 <div id="updateActions" hidden>
 <button class="action primary" id="stageRelease">Download</button>
@@ -410,11 +420,15 @@ function showUpdate(){
   if(!updateBusy)requestUpdate('check');
   return;
  }
- const {phase,latest,received,error}=updateState;
+ const {phase,latest,received,error,source}=updateState;
+ const github=source!=='private';
+ $('updateSource').hidden=!updateState.private;
+ $('updateSource').value=github?'github':'private';
+ $('releaseLink').hidden=!github;
+ $('releaseLink').href='https://github.com/donovanm21/a2core/releases'+(github&&latest?'/tag/v'+latest:'');
  const dest=b.slot==='a'?'b':'a',slot=dest.toUpperCase(),other=b.entries?.[dest];
  const pending=other?.left>0;
  const messages={
-  unconfigured:['No release feed configured','Set the HTTPS feed address and certificate on this phone.'],
   checking:['Checking for updates…','Verifying the signed release information.'],
   downloading:['Downloading release '+latest,'Received '+(received/1048576).toFixed(1)+' MiB · Keep power connected.'],
   staging:['Verifying and staging release '+latest,'Writing and checking slot '+slot+'. Keep power connected.'],
@@ -428,7 +442,8 @@ function showUpdate(){
   if(b.entries?.[b.slot]?.left!==null||b.highest==null){
    message=['Waiting for boot assessment','Updates are available after the running slot is accepted.'];
   }else if(latest<=Math.max(b.release,b.highest)){
-   message=['No newer release','The feed offers release '+latest+'. The highest staged version is '+b.highest+'.'];
+   message=latest===b.release?['Up to date','You’re running release '+latest+'.']:
+    ['No newer release',(github?'GitHub':'The private feed')+' offers release '+latest+'. The highest staged version is '+b.highest+'.'];
   }else{
    offer=true;
    message=['Release '+latest+' available','Download stages it in slot '+slot+' for the next boot. Download + upgrade also restarts the phone immediately after staging.'];
@@ -438,11 +453,13 @@ function showUpdate(){
  $('updateDetail').className=phase==='error'?'error':'';
  $('updateActions').hidden=!offer||updateBusy;
  $('checkFeed').disabled=updateBusy||['checking','downloading','staging','rebooting'].includes(phase);
+ $('updateSource').disabled=$('checkFeed').disabled;
 }
 async function requestUpdate(action){
  if(updateBusy)return;
  clearTimeout(updateTimer);
  const body={action};
+ if(action!=='status')body.source=$('updateSource').value;
  if(action==='stage'||action==='upgrade'){
   const b=data.boot,dest=b.slot==='a'?'b':'a',old=b.entries?.[dest];
   body.version=updateState.latest;
@@ -465,6 +482,7 @@ async function requestUpdate(action){
  }else if(updateState.phase==='staged')refresh();
 }
 $('checkFeed').onclick=()=>requestUpdate('check');
+$('updateSource').onchange=()=>requestUpdate('check');
 $('stageRelease').onclick=()=>requestUpdate('stage');
 $('upgradeRelease').onclick=()=>requestUpdate('upgrade');
 function maintenance(){
