@@ -91,6 +91,17 @@ The A/B builder compares the kernel in the root with the selected Image.
 Use `export A2CORE_KERNEL=6.15` to build the legacy profile. Rebuild the generic
 root for that profile before packaging it again.
 
+### Release 12 gauge module
+
+The A/B builder compiles the gauge module for the pinned 6.18 board.
+Keep the kernel LLVM tools in PATH. Run `scripts/build-kernel` before
+`scripts/prepare-rootfs` so the build cache has the board symbol list.
+For an existing verified build, `A2CORE_BOARD_OUT` may point to a prepared
+board output directory with the exact configuration and Module.symvers.
+The QEMU configuration is rejected. The VM checks that the hardware-only
+service stays inactive. Use a real phone to confirm the [charge cycle](kernel/gauge/README.md).
+The single-root installer has no automatic gauge switching.
+
 ### Release 10 board changes
 
 Keep the signed release 9 bundle intact. A new build uses a separate

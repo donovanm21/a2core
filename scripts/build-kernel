@@ -106,4 +106,6 @@ dest="$root/artifacts/$release"
 mkdir -p "$dest"
 cp "$bundle/"* "$dest/"
 (cd "$dest" && sha256sum -c SHA256SUMS)
+# prepare-rootfs reuses out/ for QEMU. Preserve the board symbol list.
+cp "$out/Module.symvers" "$build/board.symvers"
 echo "Verified kernel artifacts in $dest"

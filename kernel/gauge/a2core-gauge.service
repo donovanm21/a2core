@@ -1,0 +1,20 @@
+[Unit]
+Description=A2 Core guarded fuel gauge during USB charge holds
+ConditionPathExists=/sys/firmware/devicetree/base/soc@0/i2c@13870000
+Requires=a2core-charger.service a2core-battery.service
+After=a2core-charger.service a2core-battery.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/a2core-gauge/automatic.py
+Restart=no
+TimeoutStopSec=30
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_MODULE
+
+[Install]
+WantedBy=multi-user.target

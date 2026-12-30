@@ -129,6 +129,27 @@ The thresholds are read-only. A failed service or missing device means
 the cap is unavailable. Check the logs if the charge level keeps dropping
 below 80% with power connected. Only the tested PMIC revision is supported.
 
+On release 11, a prolonged experimental hold produced repeated
+`resume blocked` messages with `status 80 d0 77 4a`. USB was present but
+the internal VMID readings differed from the verified idle state. The
+driver kept charging inhibited. With normal temperature and no battery
+warning, disconnecting USB for about 15 seconds and reconnecting the same
+source restored automatic charging on the test phone without a reboot.
+Verify `STATUS=Charging`, negative `current_now` under
+`/sys/class/power_supply/s2mu005-fg/` and a rising percentage. If charging
+stays blocked, preserve the logs and investigate before another trial.
+Keep the charger checks enabled.
+
+### Automatic gauge fallback
+
+On A/B release 12, `a2core-gauge.service` watches for a fresh charge
+followed by a 98% pause. At 96% it can switch a verified gauge to current
+mode. It returns to voltage mode at or below 4.08 V. A percentage correction
+may follow. This does not change the 80/98 charger limits. The one-hour
+timeout and fault guards also restore voltage mode. An unexpected exit
+disables further switches for that boot. See the
+[gauge checks](../kernel/gauge/README.md) in the source tree.
+
 ## Battery monitor
 
 `a2core-battery.service` reads the S2MU005 fuel gauge every five seconds,

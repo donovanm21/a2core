@@ -160,6 +160,11 @@ else
     stop
 fi
 boot trial b 2
+guest 'test -L /etc/systemd/system/multi-user.target.wants/a2core-gauge.service &&
+       test -f /usr/local/lib/a2core-gauge/automatic.py &&
+       test ! -e /usr/local/lib/a2core-gauge/a2core_fg_cycle.ko &&
+       test "$(systemctl show -p ActiveState --value a2core-gauge)" = inactive &&
+       test "$(systemctl show -p ConditionResult --value a2core-gauge)" = no'
 identity | cmp - before
 guest 'doas -n systemctl start a2core-assess.service && doas -n journalctl -b -u a2core-assess.service --no-pager | tail -18'
 guest 'doas -n a2core-update status' | grep 'b: 2, accepted'

@@ -17,7 +17,7 @@ python3 -B -m unittest discover -s tests
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    for test in controls charger; do
+    for test in controls charger gauge_cycle; do
         gcc -std=gnu11 -Wall -Wextra -Werror "tests/test_$test.c" -o "$tmp/$test"
         "$tmp/$test"
     done

@@ -39,6 +39,14 @@ with tempfile.TemporaryDirectory(dir=out) as work:
     assert api['digest'](image) == data['root']
     def read(name):
         return sp.check_output(['debugfs','-R','cat /'+name,image],stderr=sp.DEVNULL)
+    if version >= 12:
+        gauge = root/'kernel/gauge'
+        assert read('usr/local/lib/a2core-gauge/automatic.py') == (gauge/'automatic.py').read_bytes()
+        assert read('usr/local/lib/a2core-gauge/a2core_fg_cycle.ko').startswith(b'\x7fELF')
+        assert read('etc/systemd/system/a2core-gauge.service') == (gauge/'a2core-gauge.service').read_bytes()
+        link = '/etc/systemd/system/multi-user.target.wants/a2core-gauge.service'
+        info = sp.check_output(['debugfs', '-R', 'stat '+link, image], stderr=sp.DEVNULL)
+        assert b'Type: symlink' in info and b'"/etc/systemd/system/a2core-gauge.service"' in info
     routes = (root/'generic/console-routes.conf').read_bytes()
     dashboard = (root/'console/dashboard.html').read_bytes()
     if b'podman' in read('etc/apk/world').splitlines():

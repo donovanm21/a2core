@@ -67,6 +67,23 @@ def make_root(version, target, lab, base):
     debug('symlink '+link+' '+unit+'a2core-assess.timer')
     if b'Type: symlink' not in debug('stat '+link):
         raise ValueError('Missing assessment timer')
+    # Include the new service in the disposable upgrade too. Its board
+    # condition must skip it in the VM, where no physical module is shipped.
+    if (lab and version >= 2) or (not lab and version >= 12):
+        gauge = ROOT/'kernel/gauge'
+        dest = '/usr/local/lib/a2core-gauge/'
+        debug('mkdir '+dest.rstrip('/'))
+        put(img, gauge/'automatic.py', dest+'automatic.py', mode=0o644)
+        if not lab:
+            module = 'a2core_fg_cycle.ko'
+            run(ROOT/'scripts/build-gauge', module)
+            put(img, module, dest+module)
+        name = 'a2core-gauge.service'
+        put(img, gauge/name, unit+name, mode=0o644)
+        link = unit+'multi-user.target.wants/'+name
+        debug('symlink '+link+' '+unit+name)
+        if b'Type: symlink' not in debug('stat '+link):
+            raise ValueError('Missing gauge supervisor')
     lib = '/usr/local/lib/a2core-console/'
     for path, mode in [(lib+'first-boot', 0o755), ('/etc/ssh/sshd_config.d/00-a2core.conf', 0o644)]:
         patch(path, '/etc/ssh/ssh_host_ed25519_key', '/state/identity/ssh_host_ed25519_key', mode)

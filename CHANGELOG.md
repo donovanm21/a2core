@@ -2,6 +2,14 @@
 
 [GitHub Releases](https://github.com/donovanm21/a2core/releases) · [Release procedure](RELEASES.md)
 
+## Release 12
+
+- Add automatic current-mode measurement during verified USB charge holds on
+  the SM-A260F. Return to voltage mode at 4.08 V with an independent timeout
+  and readback checks. The 98% pause and below-80% restart are unchanged.
+- Refresh the A/B root filesystem with signed packages including the Alpine
+  musl 1.2.6-r9 update. Keep the release 11 board kernel and device tree.
+
 ## Release 11
 
 - Maintenance checks GitHub Releases directly on A/B phones. Download stages

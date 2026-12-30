@@ -55,6 +55,17 @@ int main(void)
 	BLOCK(uv, 2999999);
 	BLOCK(uv, 4200001);
 	BLOCK(uv, INT_MIN);
+	/* Long USB hold on release 11. VBUS stayed present but VMID changed.
+	 * Neither changed field alone should permit an automatic resume.
+	 */
+	r = off;
+	r.uv = 3917968;
+	r.status0 = 0x80;
+	r.status2 = 0x77;
+	assert(input_ok(&r));
+	assert(decide(&r, true) == KEEP);
+	BLOCK(status0, 0x80);
+	BLOCK(status2, 0x77);
 	BLOCK(status0, 0x20);
 	BLOCK(status1, 0x50);
 	BLOCK(status1, 0xa0);

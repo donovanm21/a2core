@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Build the supervised module with the board headers, never the QEMU config.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+source "$root/kernel/profile.sh"
+[[ $release == 6.18.71-a2core-server ]]
+build="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux/a2-build/$kernel_dir"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+out="${A2CORE_BOARD_OUT:-$work/board}"
+board="$root/artifacts/$release"
+if [[ -z ${A2CORE_BOARD_OUT:-} ]]; then
+    mkdir "$out"
+    cp "$board/config" "$out/.config"
+    cp "$build/board.symvers" "$out/Module.symvers"
+    make -s -j4 -C "$build/linux-$version" ARCH=arm64 LLVM=1 O="$out" modules_prepare
+fi
+cmp "$board/config" "$out/.config"
+test -s "$out/Module.symvers"
+test "$(cat "$out/include/config/kernel.release")" = "$release"
+cp "$root"/kernel/gauge/{Makefile,cycle.h,a2core_fg_cycle.c,a2core_fg_snapshot.c} "$work/"
+make -s -C "$build/linux-$version" ARCH=arm64 LLVM=1 O="$out" M="$work" FG_CYCLE=1 modules
+module="$work/a2core_fg_cycle.ko"
+[[ $(modinfo -F vermagic "$module") == "$release "* ]]
+install -m 0600 "$module" "$1"
