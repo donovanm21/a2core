@@ -1,13 +1,4 @@
-#!/usr/bin/env bash
-set -euo pipefail
-cd "$(dirname "$0")/.."
-case "${1:-}" in
-    --containers) export A2CORE_CONTAINERS=1 ;;
-    "") : ;;
-    *) echo "Usage: scripts/build-generic [--containers]" >&2; exit 2 ;;
-esac
-export A2CORE_IMAGE_DIR="$PWD/artifacts/generic"
-./scripts/build-screen
-./scripts/build-rootfs --generic
-./scripts/build-efi --internal
-./scripts/pack-userdata
+#!/usr/bin/env python3
+from features import build, selection
+
+build(selection())

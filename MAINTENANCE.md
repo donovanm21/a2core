@@ -146,6 +146,10 @@ scripts/build-patch
 scripts/package-installer
 ```
 
+Use the [same build profile](BUILD.md#build-profiles) as the deployed
+image for each patch. New updaters compare the signed feature selection
+with `/etc/a2core-features.json` before staging the inactive slot.
+
 For the release 7 profile, use `scripts/build-patch --containers`. This
 also tests the rootless workload on an A/B guest. A plain build leaves out
 Podman. See the [container guide](containers/README.md) for storage and

@@ -18,6 +18,7 @@ case ${1:-} in
     *) echo "Usage: package-installer [--ab]" >&2; exit 2 ;;
 esac
 mkdir -p "$work/$kit"
+debugfs -R 'cat /etc/a2core-features.json' artifacts/generic/a2core.ext4 2>/dev/null > "$work/$kit/features.json"
 files=(INSTALL.md generic/README.md scripts/install-phone scripts/70-a2core-usb.rules
        artifacts/boot-a2corelte/u-boot-a2corelte.img
        artifacts/generic/a2core-userdata.simg{,.sha256})

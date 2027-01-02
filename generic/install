@@ -2,6 +2,8 @@
 # Offline builder only. Do not generate device credentials in this VM.
 set -eu
 cd /mnt
+cp /setup/features.json etc/a2core-features.json
+chmod 644 etc/a2core-features.json
 conf=etc/a2core-console
 lib=usr/local/lib/a2core-console
 mkdir -p "$conf" "$lib" usr/local/bin usr/local/share/a2core-console etc/NetworkManager/dispatcher.d/pre-down.d

@@ -16,6 +16,7 @@ BOOT = ROOT/'artifacts/boot-a2corelte'
 release, kernel_dir = sp.check_output(['bash', ROOT/'kernel/profile.sh'], text=True).split()
 KERNEL = ROOT/'artifacts'/release
 UP = ROOT/'updates'
+feature_api = runpy.run_path(str(ROOT/'scripts/features.py'))
 api = runpy.run_path(str(UP/'a2core-update'))
 put = runpy.run_path(str(ROOT/'scripts/provision-generic'))['put']
 img = 'root.ext4'
@@ -52,24 +53,36 @@ def make_root(version, target, lab, base):
         put(img, 'packages.json', '/etc/a2core-packages.json', mode=0o644)
     put(img, 'release.pub', '/etc/a2core-release.pub', mode=0o644)
     put(img, UP/'a2core-update', '/usr/local/bin/a2core-update', mode=0o755)
-    put(img, UP/'a2core-pull', '/usr/local/bin/a2core-pull', mode=0o755)
-    marker = '        location = /api/status {'
-    patch('/etc/a2core-console/nginx.conf', marker, (UP/'routes.conf').read_text()+marker, 0o644)
+    encoded = debug('cat /etc/a2core-features.json')
+    if not encoded and lab:
+        # Older VM images used one switch for Podman and its manager.
+        apps = b'podman' in debug('cat /etc/apk/world').splitlines()
+        features = feature_api['resolve'](None, [], [], apps, os.getenv('A2CORE_KERNEL') or '6.18')
+        Path('features.json').write_text(json.dumps(features, sort_keys=True)+'\n')
+        put(img, 'features.json', '/etc/a2core-features.json', mode=0o644)
+    else:
+        features = feature_api['validate'](json.loads(encoded))
     unit = '/etc/systemd/system/'
-    for name in ('a2core-assess.service', 'a2core-assess.timer', 'a2core-pull.socket', 'a2core-pull.service'):
+    for name in ('a2core-assess.service', 'a2core-assess.timer'):
         put(img, UP/name, unit+name, mode=0o644)
-    debug('mkdir '+unit+'sockets.target.wants')
-    link = unit+'sockets.target.wants/a2core-pull.socket'
-    debug('symlink '+link+' '+unit+'a2core-pull.socket')
-    if b'Type: symlink' not in debug('stat '+link):
-        raise ValueError('Missing update socket')
+    if features['web-updates']:
+        put(img, UP/'a2core-pull', '/usr/local/bin/a2core-pull', mode=0o755)
+        marker = '        location = /api/status {'
+        patch('/etc/a2core-console/nginx.conf', marker, (UP/'routes.conf').read_text()+marker, 0o644)
+        for name in ('a2core-pull.socket', 'a2core-pull.service'):
+            put(img, UP/name, unit+name, mode=0o644)
+        debug('mkdir '+unit+'sockets.target.wants')
+        link = unit+'sockets.target.wants/a2core-pull.socket'
+        debug('symlink '+link+' '+unit+'a2core-pull.socket')
+        if b'Type: symlink' not in debug('stat '+link):
+            raise ValueError('Missing update socket')
     link = unit+'timers.target.wants/a2core-assess.timer'
     debug('symlink '+link+' '+unit+'a2core-assess.timer')
     if b'Type: symlink' not in debug('stat '+link):
         raise ValueError('Missing assessment timer')
     # Include the new service in the disposable upgrade too. Its board
     # condition must skip it in the VM, where no physical module is shipped.
-    if (lab and version >= 2) or (not lab and version >= 12):
+    if features['gauge'] and version >= (2 if lab else 12):
         gauge = ROOT/'kernel/gauge'
         dest = '/usr/local/lib/a2core-gauge/'
         debug('mkdir '+dest.rstrip('/'))
@@ -88,11 +101,11 @@ def make_root(version, target, lab, base):
     for path, mode in [(lib+'first-boot', 0o755), ('/etc/ssh/sshd_config.d/00-a2core.conf', 0o644)]:
         patch(path, '/etc/ssh/ssh_host_ed25519_key', '/state/identity/ssh_host_ed25519_key', mode)
     patch(lib+'wifi.py', '/etc/localtime', '/state/identity/localtime')
+    dashboard = '/usr/local/share/a2core-console/dashboard.html'
     if lab:
         # Allow testing a dashboard change against the cached disposable base.
-        dashboard = '/usr/local/share/a2core-console/dashboard.html'
         body = (ROOT/'console/dashboard.html').read_bytes()
-        if b'<body data-apps>' in debug('cat '+dashboard):
+        if features['container-ui']:
             body = body.replace(b'<body>', b'<body data-apps>')
         Path('dashboard').write_bytes(body)
         debug('rm '+dashboard)
@@ -102,10 +115,13 @@ def make_root(version, target, lab, base):
         if version == 1:
             put(img, lab/'client.pub', '/home/operator/.ssh/authorized_keys', 1000)
             put(img, lab/'profile', '/etc/NetworkManager/system-connections/a2core.nmconnection')
+    if not features['web-updates']:
+        patch(dashboard, '<body', '<body data-no-updates', 0o644)
     run('e2fsck', '-fn', img)
+    return features
 
 
-def make_bundle(bundle, version, target, key, lab):
+def make_bundle(bundle, version, target, key, lab, features):
     bundle.mkdir()
     shutil.copyfile(lab/'virt.dtb' if lab else KERNEL/'exynos7870-a2corelte.dtb', bundle/'board.dtb')
     shutil.copyfile(CACHE/'a2-build'/kernel_dir/'Image.virt' if lab else KERNEL/'Image', bundle/'linux.efi')
@@ -124,7 +140,7 @@ def make_bundle(bundle, version, target, key, lab):
             cwd=ram, stdout=out)
     with (bundle/'root.gz').open('wb') as out:
         run('gzip','-n','-1','-c',img, stdout=out)
-    data = dict(version=version, target=target, layout=api['LAYOUT'], root=api['digest'](Path(img)),
+    data = dict(version=version, target=target, features=features, layout=api['LAYOUT'], root=api['digest'](Path(img)),
                 files={name: api['digest'](bundle/name) for name in api['FILES']})
     (bundle/'manifest.json').write_text(json.dumps(data, sort_keys=True)+'\n')
     run('openssl','pkeyutl','-sign','-inkey',key,'-rawin','-in',bundle/'manifest.json',
@@ -208,9 +224,9 @@ def main():
         run('openssl','pkey','-in',key,'-pubout','-out','release.pub')
         if (out/'release.pub').exists() and Path('release.pub').read_bytes() != (out/'release.pub').read_bytes():
             p.error('Release key mismatch')
-        make_root(args.version,target,lab,base)
+        features = make_root(args.version,target,lab,base)
         bundle = Path(temp)/name
-        make_bundle(bundle,args.version,target,key,lab)
+        make_bundle(bundle,args.version,target,key,lab,features)
         if args.image:
             make_image(bundle,args.version,target,lab)
         for path in Path(temp).glob('a2core-userdata*'):

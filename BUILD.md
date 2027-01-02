@@ -28,11 +28,61 @@ outside the checkout.
 | 7 | `./scripts/test-generic` then `./scripts/test-generic --internal` | Test enrollment and internal boot on disposable copies |
 | 8 | `./scripts/package-installer` | Installer archive and SHA-256 checksum under `artifacts/` |
 
-For Podman, use [the container build](containers/README.md#build-and-test)
-at step 5. For two roots, follow [A/B packaging and signing](MAINTENANCE.md#ab-releases-and-rollback)
+At step 5, choose a [build profile](#build-profiles) and review the
+[container requirements](containers/README.md#build-and-test) if using Podman.
+For two roots, follow [A/B packaging and signing](MAINTENANCE.md#ab-releases-and-rollback)
 after testing the generic base. Keep the VM kernel and the test U-Boot on
 the host. The generic image omits saved Wi-Fi and SSH credentials.
 See [additional tests](generic/README.md#build-and-test) for the simulated radio.
+
+## Build profiles
+
+Choose components at step 5 with Python 3.11 or newer. Preview the exact
+selection without downloading packages or changing images.
+
+```sh
+./scripts/build-generic --profile minimal --enable containers --print-features
+./scripts/build-generic --profile full --disable web-updates --print-features
+./scripts/build-generic --profile profiles/cli.toml --print-features
+```
+
+Remove `--print-features` to build. Each build replaces the generic artifacts
+in this checkout. Use the same options with `./scripts/build-patch` to refresh
+packages and run the VM checks. Use a separate build directory or checkout
+for each variant you want to retain.
+
+| Feature | minimal | standard (default) | full | Effect |
+| --- | --- | --- | --- | --- |
+| `containers` | off | off | on | Rootless Podman, dedicated app account, storage and CLI |
+| `container-ui` | off | off | on | Container tab, management API, socket and catalog autostart. Requires `containers` |
+| `web-updates` | off | on | on | A/B Maintenance download and upgrade controls, routes and pull service |
+| `gauge` | off | on | on | Automatic current-mode measurement with voltage fallback on 6.18 A/B releases from 12 onward |
+
+The single-root image records the two A/B choices for later packaging.
+All profiles retain Wi-Fi setup, enrollment, dashboard, SSH, web terminal,
+firewall, charge limits and low-battery shutdown. Signed manual updates,
+boot assessment and rollback remain available on A/B images. The historical
+6.15 kernel defaults to `gauge = false` and rejects enabling it.
+
+Copy [profiles/cli.toml](profiles/cli.toml) for a downstream build. A file
+contains one `[features]` table with boolean values. Omitted keys inherit
+`standard`. Paths resolve from the caller's working directory. Repeat
+`--enable NAME` or `--disable NAME` to override the profile. Disabling
+`containers` removes its UI too. Unknown names, conflicting flags, and
+enabling the UI without Podman stop the build before it starts.
+The existing `--containers` shortcut enables both container features.
+`A2CORE_CONTAINERS=1` still works as the base when no profile is given.
+
+After building, inspect `/etc/a2core-features.json` in the image or
+`features.json` in the installer kit. [A/B packaging](MAINTENANCE.md#ab-releases-and-rollback)
+reads the selection from the verified generic root and signs it in
+`manifest.json`. Rebuild an older base once to add this metadata.
+Keep a downstream signing key and matching release feed for each product.
+On a device running the feature-aware updater, both manual staging and
+browser updates require the same resolved flags in the signed release.
+Missing metadata or a different selection stops staging. Plan a fresh
+install and backup if changing profiles. Older devices only gain this
+check after booting an updated system.
 
 ## Reference material
 

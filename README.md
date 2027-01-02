@@ -75,6 +75,10 @@ verifying downloads and using the optional private feed.
 
 ## Development
 
+Choose a [build profile](BUILD.md#build-profiles) or supply a TOML file to
+select Podman, container management, web updates and automatic gauge switching.
+Preview with `./scripts/build-generic --profile full --print-features`.
+
 [Build and hardware notes](BUILD.md) · [Contributing](CONTRIBUTING.md) · [Agent instructions](AGENTS.md) · [Release tags](RELEASES.md) · [Code of conduct](CODE_OF_CONDUCT.md)
 
 Created in [T3 Code](https://t3.codes).

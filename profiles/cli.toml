@@ -1,0 +1,6 @@
+# Rootless Podman from the terminal, with manual signed A/B updates.
+[features]
+containers = true
+container-ui = false
+web-updates = false
+gauge = true

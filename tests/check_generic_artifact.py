@@ -1,5 +1,7 @@
 """Check for existing laptop credentials without echoing their values."""
 from pathlib import Path
+import json
+import runpy
 import mmap
 import subprocess
 import tarfile
@@ -54,10 +56,16 @@ assert b'MulticastDNS=yes' in read('etc/systemd/resolved.conf.d/80-a2core-mdns.c
 assert b'/hostname' in read('etc/systemd/system/a2core-identity.service')
 assert b'/battery.py' in read('etc/systemd/system/a2core-battery.service')
 assert read('etc/systemd/system/a2core-charger.service') == (base.parents[1]/'generic/a2core-charger.service').read_bytes()
-containers = b'podman' in read('etc/apk/world').splitlines()
+validate = runpy.run_path(str(base.parents[1]/'scripts/features.py'))['validate']
+settings = read('etc/a2core-features.json')
+if not settings:
+    raise SystemExit('Missing build features. Rebuild the generic image with scripts/build-generic.')
+features = validate(json.loads(settings))
+containers = features['containers']
+assert containers == (b'podman' in read('etc/apk/world').splitlines())
 dashboard = (base.parents[1]/'console/dashboard.html').read_bytes()
 routes = (base.parents[1]/'generic/console-routes.conf').read_bytes()
-if containers:
+if features['container-ui']:
     dashboard = dashboard.replace(b'<body>', b'<body data-apps>')
     marker = b'        root /usr/local/share/a2core-console;\n'
     routes = routes.replace(marker, marker + (base.parents[1]/'containers/routes.conf').read_bytes())
@@ -103,14 +111,18 @@ for name in ('sshd.service.requires/a2core-firewall.service',
     assert (b'/dev/null' if '/' not in name else ('/etc/systemd/system/'+Path(name).name).encode()) in info, name
 print('Firewall, SSH policy, certificate timer, package tracking and service masks verified.')
 
+ui_files = ('usr/local/lib/a2core-apps/manager.py', 'etc/systemd/user/a2core-catalog.target',
+            'etc/systemd/system/a2core-manager.service', 'etc/systemd/system/a2core-manager.socket',
+            'etc/systemd/system/a2core-apps-boot.service')
+cli_files = ('usr/local/bin/a2core-app', 'usr/local/lib/a2core-apps/prepare-store',
+             'etc/systemd/system/var-lib-a2apps.mount', 'etc/systemd/system/a2core-apps-prepare.service',
+             'etc/systemd/system/user@1101.service.d/store.conf')
+for feature, files in [('containers', cli_files), ('container-ui', ui_files)]:
+    for name in files:
+        expected = (base.parents[1]/'containers'/Path(name).name).read_bytes() if features[feature] else b''
+        assert read(name) == expected, name
 if containers:
     assert 'CONFIG_EXT4_FS_SECURITY=y' in (kernel/'config').read_text().splitlines()
-    for name in ('usr/local/lib/a2core-apps/manager.py', 'etc/systemd/user/a2core-catalog.target',
-                 'etc/systemd/system/a2core-manager.service','etc/systemd/system/a2core-manager.socket',
-                 'etc/systemd/system/a2core-apps-boot.service','usr/local/bin/a2core-app', 'usr/local/lib/a2core-apps/prepare-store',
-                 'etc/systemd/system/var-lib-a2apps.mount', 'etc/systemd/system/a2core-apps-prepare.service',
-                 'etc/systemd/system/user@1101.service.d/store.conf'):
-        assert read(name) == (base.parents[1]/'containers'/Path(name).name).read_bytes(), name
     for kind in ('uid', 'gid'):
         assert read('etc/sub'+kind) == b'a2apps:100000:65536\n'
         path = '/usr/bin/new'+kind+'map'

@@ -37,6 +37,22 @@ class Releases(TestCase):
     def test_signature(self):
         self.assertEqual(self.verify()['version'],4)
 
+    def test_device_requires_signed_feature_match(self):
+        settings = self.base/'features.json'
+        settings.write_text('{"containers":false,"gauge":true}')
+        with patch.dict(api['signed_manifest'].__globals__, PUB=self.pub, FEATURES=settings):
+            with self.assertRaisesRegex(ValueError, 'Incompatible build features'):
+                api['signed_manifest'](self.src, self.pub, 'sm-a260f')
+            data = json.loads(self.manifest.read_text())
+            data['features'] = dict(gauge=True, containers=False)
+            self.manifest.write_text(json.dumps(data))
+            sp.run(['openssl','pkeyutl','-sign','-rawin','-inkey',self.key,'-in',self.manifest,
+                    '-out',self.src/'manifest.sig'],check=True)
+            self.assertEqual(self.verify()['features'], data['features'])
+            settings.write_text('{"containers":true,"gauge":true}')
+            with self.assertRaisesRegex(ValueError, 'Incompatible build features'):
+                api['signed_manifest'](self.src, self.pub, 'sm-a260f')
+
     def test_altered_manifest(self):
         self.manifest.write_text(self.manifest.read_text()+' ')
         with self.assertRaises(sp.CalledProcessError):

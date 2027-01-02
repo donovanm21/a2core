@@ -3,6 +3,8 @@
 set -euo pipefail
 ram=$1
 fs=$2
+containers=$3
+container_ui=$4
 dest="$ram/setup/generic"
 mkdir -p "$dest" "$ram/console"
 "$fs/x86_64/sbin/apk.static" --root "$fs/db" --arch aarch64 --no-progress --cache-max-age 720 \
@@ -28,15 +30,18 @@ for unit in a2core-console a2core-terminal; do
 done
 sed -i '/^Environment=TZ=/d' "$ram/setup/a2core-screen.service"
 
-if [[ ${A2CORE_CONTAINERS:-0} == 1 ]]; then
-    sed -i '/^        root /r containers/routes.conf' "$dest/nginx.conf"
-    sed -i 's/<body>/<body data-apps>/' "$dest/dashboard.html"
+if [[ $containers == 1 ]]; then
     mapfile -t extras < containers/packages
     mkdir "$ram/apps" "$ram/setup/apps"
     apk=("$fs/x86_64/sbin/apk.static" --root "$fs/db" --arch aarch64 --no-progress --cache-max-age 720)
     "${apk[@]}" fetch --output "$ram/apps" "${extras[@]}"
     "${apk[@]}" verify "$ram"/apps/*.apk
-    cp containers/{a2core-app,prepare-store,install,store.conf,manager.py,*.socket,*.target,*.service,*.mount} "$ram/setup/apps/"
+    cp containers/{a2core-app,prepare-store,install,store.conf,a2core-apps-prepare.service,var-lib-a2apps.mount} "$ram/setup/apps/"
+    if [[ $container_ui == 1 ]]; then
+        sed -i '/^        root /r containers/routes.conf' "$dest/nginx.conf"
+        sed -i 's/<body>/<body data-apps>/' "$dest/dashboard.html"
+        cp containers/{manager.py,a2core-manager.socket,a2core-manager.service,a2core-apps-boot.service,a2core-catalog.target} "$ram/setup/apps/"
+    fi
     cp "$ram"/apps/*.apk "$ram/console/"
     rm -r "$ram/apps"
 fi

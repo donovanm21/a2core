@@ -20,6 +20,7 @@ for manager in system user; do
         ln -sf /dev/null "etc/systemd/$manager/$unit"
     done
 done
+[ -f /setup/apps/manager.py ] || exit 0
 cp /setup/apps/manager.py usr/local/lib/a2core-apps/
 cp /setup/apps/a2core-manager.socket etc/systemd/system/
 mkdir -p etc/systemd/user/default.target.wants

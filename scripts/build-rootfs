@@ -35,7 +35,9 @@ if [[ -x "$root/artifacts/screen/a2core-screen" ]]; then
     cp "$root/artifacts/screen/a2core-screen" "$root/screen/a2core-screen.service" "$ram/setup/"
 fi
 if [[ ${1:-} == --generic ]]; then
-    if [[ ${A2CORE_CONTAINERS:-0} == 1 ]]; then
+    flags=$(python3 -B "$root/scripts/features.py" "$ram/setup/features.json")
+    read -r containers container_ui <<< "$flags"
+    if [[ $containers == 1 ]]; then
         grep -Fxq CONFIG_EXT4_FS_SECURITY=y "$kernel/config"
         "$cache/a2-build/$kernel_dir/linux-$version/scripts/extract-ikconfig" "$cache/a2-build/$kernel_dir/Image.virt" >"$work/virt.config"
         grep -Fxq CONFIG_EXT4_FS_SECURITY=y "$work/virt.config" || {
@@ -45,7 +47,7 @@ if [[ ${1:-} == --generic ]]; then
     fi
     test -x "$ram/setup/a2core-screen"
     sed -i 's/^AllowUsers .*/AllowUsers operator/' "$ram/setup/sshd.conf"
-    (cd "$root" && bash generic/stage "$ram" "$fs")
+    (cd "$root" && bash generic/stage "$ram" "$fs" "$containers" "$container_ui")
 else
     for key in client ssh_host_ed25519_key; do
         if [[ ! -f $key ]]; then
@@ -60,7 +62,8 @@ fi
 img="$work/a2core.ext4"
 truncate -s 1G "$img"
 mkfs.ext4 -q -F -L pmOS_root -m 1 "$img"
-timeout 480 "$tools/usr/bin/qemu-system-aarch64" -nodefaults -no-reboot -machine virt \
+# Package triggers can take several minutes under ARM emulation on shared hosts.
+timeout 1500 "$tools/usr/bin/qemu-system-aarch64" -nodefaults -no-reboot -machine virt \
     -cpu cortex-a53 -smp 2 -m 1024 -display none -monitor none -serial stdio -nic none \
     -kernel "$cache/a2-build/$kernel_dir/Image.virt" -initrd "$work/build.cpio" \
     -drive "if=none,id=disk,file=$img,format=raw" -device virtio-blk-device,drive=disk \

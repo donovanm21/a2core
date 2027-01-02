@@ -82,6 +82,16 @@ class PullTests(TestCase):
         self.assertEqual(self.state['phase'], 'staged')
         self.assertEqual(self.commands, ['install'])
 
+    def test_incompatible_profile_is_not_offered(self):
+        settings = self.feed/'features.json'
+        settings.write_text('{"containers":true}')
+        with patch.dict(api['signed_manifest'].__globals__, PUB=self.pub, FEATURES=settings):
+            pull['worker']('check', None, 'private', None)
+        self.assertEqual(self.state['phase'], 'error')
+        self.assertIn('installed features', self.state['error'])
+        self.assertIsNone(self.state['latest'])
+        self.assertFalse(self.commands)
+
     def test_reboot_requires_successful_install(self):
         self.fail = True
         pull['worker']('upgrade', 2, 'private', api['digest'](self.bundle/'manifest.json'))

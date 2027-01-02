@@ -63,7 +63,15 @@ else
     "$root/scripts/build-ab" --test-dir "$lab" 2
 fi
 A2CORE_KERNEL="$from_kernel" "$from_tree/scripts/build-ab" --test-dir "$lab" "${from_args[@]}" --image 1
+feature_enabled() {
+    python3 -c 'import json, sys; sys.exit(not json.load(open(sys.argv[1]))["features"][sys.argv[2]])' \
+        "release-$1/manifest.json" "$2"
+}
 if [[ $mode == --pull ]]; then
+    if ! feature_enabled 2 web-updates; then
+        echo 'Pull tests require a build with web-updates enabled.' >&2
+        exit 2
+    fi
     "$root/scripts/serve-updates" release-2 --config "$lab/feed" --advertise 10.0.2.100 --port "$feed_port" >feed.log 2>&1 &
     feed_pid=$!
     python3 "$root/tests/github_feed.py" "$fixture_port" >github.log 2>&1 &
@@ -117,6 +125,12 @@ if [[ $mode == --containers ]]; then
         chmod 700 vm
         python3 "$root/tests/check_generic.py"
     fi
+    if ! feature_enabled 1 container-ui; then
+        guest 'test ! -e /etc/systemd/system/a2core-manager.socket && test ! -e /usr/local/lib/a2core-apps/manager.py && test ! -e /etc/systemd/system/a2core-apps-boot.service'
+        stop
+        echo 'Command-line containers passed without the web manager.'
+        exit 0
+    fi
     guest 'doas -n python3 -I - before' < "$root/tests/catalog-guest.py"
     stop
     boot autostart a 1
@@ -160,11 +174,22 @@ else
     stop
 fi
 boot trial b 2
-guest 'test -L /etc/systemd/system/multi-user.target.wants/a2core-gauge.service &&
+if feature_enabled 2 gauge; then
+    guest 'test -L /etc/systemd/system/multi-user.target.wants/a2core-gauge.service &&
        test -f /usr/local/lib/a2core-gauge/automatic.py &&
        test ! -e /usr/local/lib/a2core-gauge/a2core_fg_cycle.ko &&
        test "$(systemctl show -p ActiveState --value a2core-gauge)" = inactive &&
        test "$(systemctl show -p ConditionResult --value a2core-gauge)" = no'
+else
+    guest 'test ! -e /etc/systemd/system/a2core-gauge.service && test ! -e /usr/local/lib/a2core-gauge'
+fi
+if feature_enabled 2 web-updates; then
+    guest 'test -x /usr/local/bin/a2core-pull && systemctl is-active a2core-pull.socket'
+else
+    guest 'test ! -e /usr/local/bin/a2core-pull && test ! -e /etc/systemd/system/a2core-pull.socket &&
+           ! grep -q /api/updates /etc/a2core-console/nginx.conf &&
+           grep -q data-no-updates /usr/local/share/a2core-console/dashboard.html'
+fi
 identity | cmp - before
 guest 'doas -n systemctl start a2core-assess.service && doas -n journalctl -b -u a2core-assess.service --no-pager | tail -18'
 guest 'doas -n a2core-update status' | grep 'b: 2, accepted'

@@ -22,6 +22,8 @@ def check(host, login, cert):
         ctx = browser.new_context(http_credentials={'username':username,'password':password,'origin':origin})
         page = ctx.new_page()
         errors = []
+        update_requests = []
+        page.on('request', lambda req: update_requests.append(req.url) if req.url.endswith('/api/updates') else None)
         page.on('pageerror',lambda exc: errors.append(str(exc)[:160]))
         page.set_default_timeout(45000)
         page.goto(origin+'/')
@@ -37,6 +39,8 @@ def check(host, login, cert):
                 page.get_by_role('link',name=view,exact=True).click()
                 page.locator('#'+view.lower()).wait_for()
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (view,w)
+        if page.locator('body[data-no-updates]').count():
+            assert page.locator('#updates').is_hidden() and not update_requests
         page.get_by_role('link',name='Services').click()
         page.locator('#query').fill('sshd')
         assert page.locator('#units h3').all_text_contents()==['SSH server']

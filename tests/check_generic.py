@@ -196,7 +196,7 @@ assert request(new,'/api/status')[0]==401 and request(final,'/api/status')[0]==2
 assert not vm('systemctl --failed --no-legend')
 print('Rotation via console-login passed. Both old credentials rejected.')
 
-if b'<body data-apps>' in request(final,'/')[1]:
+if b' data-apps>' in request(final,'/')[1]:
     assert catalog(None,listing,origin)[0] == 401
     assert catalog(starter,listing,origin)[0] == 401
     assert catalog(final,listing)[0] == 403

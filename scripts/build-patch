@@ -1,28 +1,33 @@
-#!/usr/bin/env bash
-# Build a review candidate with new indexes. No signing, remote writes or reboot.
-set -euo pipefail
-cd "$(dirname "$0")/.."
-case "${1:-}" in
-    --containers) export A2CORE_CONTAINERS=1 ;;
-    "") : ;;
-    *) echo 'Usage: scripts/build-patch [--containers]' >&2; exit 2 ;;
-esac
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/mobile-linux"
-export A2CORE_PACKAGE_CACHE
-A2CORE_PACKAGE_CACHE=$(mktemp -d "$cache/patch.XXXXXXXX")
-trap 'rm -rf "$A2CORE_PACKAGE_CACHE"' EXIT
-# Reverify the bootstrap binaries under the pinned pmbootstrap public keys.
-for arch in x86_64 aarch64; do
-    mkdir "$A2CORE_PACKAGE_CACHE/$arch"
-    cp "$cache/fs/$arch/apk.apk" "$A2CORE_PACKAGE_CACHE/$arch/"
-done
-scripts/prepare-rootfs --packages-only
-scripts/build-generic
-python3 tests/check_generic_artifact.py
-scripts/security-audit --inventory artifacts/generic/packages.json
-scripts/test-generic --internal
-scripts/test-generic --radio
-if [[ ${A2CORE_CONTAINERS:-0} == 1 ]]; then scripts/test-ab --containers; fi
-scripts/test-rollback
-scripts/test-ab
-echo 'Review the package inventory, kernel and VM results before signing a new version.'
+#!/usr/bin/env python3
+"""Build a review candidate with fresh indexes, without signing or installing."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from features import ROOT, build, selection
+
+
+def run(*cmd):
+    subprocess.run(cmd, cwd=ROOT, check=True)
+
+
+values = selection()
+cache = Path(os.getenv('XDG_CACHE_HOME') or Path.home()/'.cache')/'mobile-linux'
+with tempfile.TemporaryDirectory(prefix='patch.', dir=cache) as work:
+    os.environ['A2CORE_PACKAGE_CACHE'] = work
+    for arch in ('x86_64', 'aarch64'):
+        (Path(work)/arch).mkdir()
+        shutil.copy(cache/'fs'/arch/'apk.apk', Path(work)/arch)
+    run('scripts/prepare-rootfs', '--packages-only')
+    build(values)
+    run('python3', 'tests/check_generic_artifact.py')
+    run('scripts/security-audit', '--inventory', 'artifacts/generic/packages.json')
+    run('scripts/test-generic', '--internal')
+    run('scripts/test-generic', '--radio')
+    if values['containers']:
+        run('scripts/test-ab', '--containers')
+    run('scripts/test-rollback')
+    run('scripts/test-ab')
+print('Review the package inventory, kernel and VM results before signing a new version.')

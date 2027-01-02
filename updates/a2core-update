@@ -25,6 +25,7 @@ ESP_FILES = ('linux.efi', 'board.dtb', 'initramfs.gz')
 FILES = (*ESP_FILES, 'root.gz')
 STATE = Path('/state')
 META = Path('/etc/a2core-release')
+FEATURES = Path('/etc/a2core-features.json')
 PUB = Path('/etc/a2core-release.pub')
 BOOT = Path('/run/a2core-esp')
 BOOT_SNAPSHOT = Path('/run/a2core-boot.json')
@@ -56,6 +57,13 @@ def signed_manifest(dest, pub, target):
     require(data['layout'] == LAYOUT and data['target'] == target, 'Incompatible release')
     require(type(data['version']) is int and 0 < data['version'] < 10**9, 'Bad version')
     require(set(data['files']) == set(FILES), 'Unexpected file list')
+    if pub == PUB:
+        # Enforce the installed selection for both the web and local updater.
+        installed = json.loads(FEATURES.read_bytes())
+        require(isinstance(installed, dict) and installed and
+                all(type(v) is bool for v in installed.values()) and
+                json.dumps(installed, sort_keys=True) == json.dumps(data.get('features'), sort_keys=True),
+                'Incompatible build features')
     return data
 
 

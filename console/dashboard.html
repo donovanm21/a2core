@@ -410,7 +410,9 @@ function services(){
  if(!data.changes.length)$('changes').append(node('small','','No state changes observed since monitoring began.'));
 }
 let updateState=null,updateBusy=false,updateTimer;
+const hasUpdates=!document.body.hasAttribute('data-no-updates');
 function showUpdate(){
+ if(!hasUpdates)return;
  const b=data?.boot;
  $('updates').hidden=!b?.slot;
  if(!b?.slot||$('maintenance').hidden)return;
@@ -456,6 +458,7 @@ function showUpdate(){
  $('updateSource').disabled=$('checkFeed').disabled;
 }
 async function requestUpdate(action){
+ if(!hasUpdates)return;
  if(updateBusy)return;
  clearTimeout(updateTimer);
  const body={action};

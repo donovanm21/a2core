@@ -159,6 +159,8 @@ def worker(action, version, source, expected):
             message = 'Check internet access, the phone clock and available storage.'
         elif isinstance(exc, OSError):
             message = 'Check the feed address, network and available storage.'
+        elif isinstance(exc, ValueError) and str(exc) == 'Incompatible build features':
+            message = 'This release does not match the installed features. Choose a matching feed.'
         elif isinstance(exc, ValueError) and str(exc).startswith(('Connect power', 'Insufficient free space')):
             message = str(exc)
         elif state['phase'] == 'rebooting':
