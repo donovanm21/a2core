@@ -2,6 +2,17 @@
 
 [GitHub Releases](https://github.com/donovanm21/a2core/releases) · [Release procedure](RELEASES.md)
 
+## Release 13
+
+- Build the SM-A260F release with the [full profile](BUILD.md#build-profiles).
+  It includes rootless Podman, web container management, browser updates
+  and automatic fuel-gauge switching. The 80% and 98% charge limits remain in place.
+- Select components for downstream builds with presets, TOML or command-line
+  flags. The installer and signed update manifest record the selection.
+- Once installed, the updater checks for matching features before staging
+  a new release. Manual signed updates and rollback remain available on all
+  A/B profiles.
+
 ## Release 12
 
 - Add automatic current-mode measurement during verified USB charge holds on
